@@ -696,7 +696,6 @@ mod tests {
 
     #[test]
     fn create_append_close_then_resume_round_trip() {
-        use std::sync::Mutex;
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         let root = std::env::temp_dir().join(format!("z0env_{}", std::process::id()));
@@ -749,7 +748,6 @@ mod tests {
 
     #[test]
     fn purge_respects_max_sessions_and_keeps_current() {
-        use std::sync::Mutex;
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         let root = std::env::temp_dir().join(format!("z0purge_{}", std::process::id()));

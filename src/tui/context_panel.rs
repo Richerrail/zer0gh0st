@@ -216,8 +216,10 @@ mod tests {
 
     #[test]
     fn touched_files_are_listed() {
-        let mut info = ContextInfo::default();
-        info.touched_files = vec!["src/auth/session.ts".into()];
+        let info = ContextInfo {
+            touched_files: vec!["src/auth/session.ts".into()],
+            ..Default::default()
+        };
         let lines = build_lines(&info);
         let joined: String = lines
             .iter()
