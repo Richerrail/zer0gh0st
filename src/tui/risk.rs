@@ -179,7 +179,10 @@ mod tests {
         assert_eq!(RiskLevel::classify("text_editor", "{}"), RiskLevel::Write);
         assert_eq!(RiskLevel::classify("web_search", "q"), RiskLevel::Network);
         assert_eq!(RiskLevel::classify("read_image", "p"), RiskLevel::ReadOnly);
-        assert_eq!(RiskLevel::classify("memory_delete", "id"), RiskLevel::Delete);
+        assert_eq!(
+            RiskLevel::classify("memory_delete", "id"),
+            RiskLevel::Delete
+        );
     }
 
     #[test]

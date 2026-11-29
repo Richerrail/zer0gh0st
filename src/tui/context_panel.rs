@@ -79,10 +79,7 @@ impl Default for ContextInfo {
 fn rule_line(label: &str, p: Policy) -> Line<'static> {
     Line::from(vec![
         Span::styled(label.to_string(), Style::default().fg(palette::TEXT)),
-        Span::styled(
-            format!("  {}", p.label()),
-            Style::default().fg(p.color()),
-        ),
+        Span::styled(format!("  {}", p.label()), Style::default().fg(p.color())),
     ])
 }
 
@@ -92,7 +89,9 @@ pub fn build_lines(info: &ContextInfo) -> Vec<Line<'static>> {
 
     out.push(Line::from(Span::styled(
         "PERMISSIONS",
-        Style::default().fg(palette::MUTED).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(palette::MUTED)
+            .add_modifier(Modifier::BOLD),
     )));
     out.push(rule_line("lecture", info.read));
     out.push(rule_line("écriture", info.write));
@@ -102,7 +101,9 @@ pub fn build_lines(info: &ContextInfo) -> Vec<Line<'static>> {
     out.push(Line::from(""));
     out.push(Line::from(Span::styled(
         format!("FICHIERS TOUCHÉS ({})", info.touched_files.len()),
-        Style::default().fg(palette::MUTED).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(palette::MUTED)
+            .add_modifier(Modifier::BOLD),
     )));
     if info.touched_files.is_empty() {
         out.push(Line::from(Span::styled(
@@ -121,7 +122,9 @@ pub fn build_lines(info: &ContextInfo) -> Vec<Line<'static>> {
     out.push(Line::from(""));
     out.push(Line::from(Span::styled(
         "ENVIRONNEMENT",
-        Style::default().fg(palette::MUTED).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(palette::MUTED)
+            .add_modifier(Modifier::BOLD),
     )));
     if !info.model.is_empty() {
         out.push(Line::from(Span::styled(
@@ -139,7 +142,9 @@ pub fn build_lines(info: &ContextInfo) -> Vec<Line<'static>> {
     out.push(Line::from(""));
     out.push(Line::from(Span::styled(
         "RÈGLES ACTIVES",
-        Style::default().fg(palette::MUTED).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(palette::MUTED)
+            .add_modifier(Modifier::BOLD),
     )));
     out.push(Line::from(Span::styled(
         "ask : write · shell · delete",
@@ -175,7 +180,9 @@ pub fn draw(f: &mut Frame, area: Rect, info: &ContextInfo) {
         .style(Style::default().bg(palette::PANEL))
         .title(Span::styled(
             " ⛨ Contexte de la session ",
-            Style::default().fg(palette::TEXT).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette::TEXT)
+                .add_modifier(Modifier::BOLD),
         ));
     let inner = block.inner(area);
     f.render_widget(block, area);

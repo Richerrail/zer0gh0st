@@ -616,8 +616,9 @@ pub async fn run(
                 });
             }
             Err(e) => {
-                app.messages
-                    .push(ChatMessage::notice(format!("⚠ persistance indisponible : {e}")));
+                app.messages.push(ChatMessage::notice(format!(
+                    "⚠ persistance indisponible : {e}"
+                )));
             }
         }
     }
@@ -1338,9 +1339,8 @@ fn handle_command(app: &mut App, text: &str, ui_tx: &UnboundedSender<UiEvent>) {
                     app.focus_panel = true;
                 }
                 Some(_) => {
-                    app.messages.push(ChatMessage::notice(
-                        "Usage: /fun [list|reload|open]",
-                    ));
+                    app.messages
+                        .push(ChatMessage::notice("Usage: /fun [list|reload|open]"));
                 }
             }
         }
@@ -2744,8 +2744,9 @@ fn handle_role(app: &mut App, args: &[&str], ui_tx: &UnboundedSender<UiEvent>) {
 }
 fn cmd_resume(app: &mut App, args: &[&str]) {
     if app.streaming {
-        app.messages
-            .push(ChatMessage::notice("Attends la fin de la réponse pour changer de session."));
+        app.messages.push(ChatMessage::notice(
+            "Attends la fin de la réponse pour changer de session.",
+        ));
         return;
     }
     let prefix = args.join(" ");
@@ -2784,9 +2785,9 @@ fn cmd_resume(app: &mut App, args: &[&str]) {
                 )));
                 app.resume_notice = Some((app.messages.len() - 1, std::time::Instant::now()));
             }
-            Err(e) => app
-                .messages
-                .push(ChatMessage::notice(format!("session '{id}' illisible : {e}"))),
+            Err(e) => app.messages.push(ChatMessage::notice(format!(
+                "session '{id}' illisible : {e}"
+            ))),
         },
         Err(cands) if cands.is_empty() => app
             .messages
@@ -4548,9 +4549,7 @@ fn handle_input(ev: Event, app: &mut App, ui_tx: &UnboundedSender<UiEvent>) {
             .unwrap_or(false)
         };
         // Bouton STOP d'urgence : clic gauche → interrompt l'agent.
-        if matches!(me.kind, MouseEventKind::Down(MouseButton::Left))
-            && inside(app.btn_stop)
-        {
+        if matches!(me.kind, MouseEventKind::Down(MouseButton::Left)) && inside(app.btn_stop) {
             request_stop(app);
             return;
         }
@@ -4773,9 +4772,7 @@ fn handle_input(ev: Event, app: &mut App, ui_tx: &UnboundedSender<UiEvent>) {
         }
 
         // Menu `/fun` ouvert dans le side-mode (mode Chat) : il gère l'input.
-        if app.side_mode == Some(crate::fun::Mode::Fun)
-            && app.fun_menu
-            && fun_menu_key(app, k.code)
+        if app.side_mode == Some(crate::fun::Mode::Fun) && app.fun_menu && fun_menu_key(app, k.code)
         {
             return;
         }
@@ -5306,9 +5303,11 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
         UiEvent::ToolCall { name, args } => {
             persist_tool_proposed(app, &name, &args);
             let idx = app.messages.len();
-            app.messages.push(ChatMessage::notice(
-                cards::card_notice(&name, &args, risk::ToolCallStatus::Running),
-            ));
+            app.messages.push(ChatMessage::notice(cards::card_notice(
+                &name,
+                &args,
+                risk::ToolCallStatus::Running,
+            )));
             // Carte colorée associée à ce message (rendu dans draw_chat).
             let risk_level = risk::RiskLevel::classify(&name, &args);
             let verb = match risk_level {
@@ -5337,18 +5336,13 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
         UiEvent::ToolResult(r) => {
             let first = r.lines().next().unwrap_or("").to_string();
             // Passe la dernière carte « ◐ en cours » à « ● terminé ».
-            if let Some(m) = app
-                .messages
-                .iter_mut()
-                .rev()
-                .find(|m| {
-                    m.role == "notice"
-                        && m.content
-                            .as_deref()
-                            .map(|c| c.contains("◐ en cours"))
-                            .unwrap_or(false)
-                })
-            {
+            if let Some(m) = app.messages.iter_mut().rev().find(|m| {
+                m.role == "notice"
+                    && m.content
+                        .as_deref()
+                        .map(|c| c.contains("◐ en cours"))
+                        .unwrap_or(false)
+            }) {
                 if let Some(c) = m.content.as_mut() {
                     *c = c.replace("◐ en cours", "● terminé");
                 }
@@ -5570,8 +5564,16 @@ fn build_context_info(app: &App) -> context_panel::ContextInfo {
         model: app.active_endpoint.clone(),
         safe_mode: !app.code_exec,
         read: Policy::Allow,
-        write: if app.code_exec { Policy::Ask } else { Policy::Deny },
-        shell: if app.code_exec { Policy::Ask } else { Policy::Deny },
+        write: if app.code_exec {
+            Policy::Ask
+        } else {
+            Policy::Deny
+        },
+        shell: if app.code_exec {
+            Policy::Ask
+        } else {
+            Policy::Deny
+        },
         network: Policy::Deny,
         touched_files: Vec::new(),
         snapshot_available: true,
@@ -5639,13 +5641,15 @@ fn draw(f: &mut Frame, app: &mut App) {
         // (app.mode), sinon cards provider/zer0chan/radio.
         use crate::fun::Mode;
         match app.side_mode {
-            Some(m @ (Mode::Radio
-            | Mode::BinTime
-            | Mode::Top
-            | Mode::File
-            | Mode::Cg
-            | Mode::Term
-            | Mode::Fun)) => draw_panel(f, side[1], app, m),
+            Some(
+                m @ (Mode::Radio
+                | Mode::BinTime
+                | Mode::Top
+                | Mode::File
+                | Mode::Cg
+                | Mode::Term
+                | Mode::Fun),
+            ) => draw_panel(f, side[1], app, m),
             _ => {
                 if app.mode == Mode::Pong {
                     app.pong.draw(f, side[1]);
@@ -5670,13 +5674,8 @@ fn draw(f: &mut Frame, app: &mut App) {
                     } else {
                         None
                     };
-                    app.sidebar_max = sidebar::draw_bottom(
-                        f,
-                        side[1],
-                        &side_info,
-                        app.sidebar_scroll,
-                        focus,
-                    );
+                    app.sidebar_max =
+                        sidebar::draw_bottom(f, side[1], &side_info, app.sidebar_scroll, focus);
                 }
             }
         }
@@ -5721,7 +5720,12 @@ fn draw_confirm_modal(f: &mut Frame, area: Rect, _app: &App) {
     let h = 14u16.min(area.height.saturating_sub(4).max(8));
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
-    let rect = Rect { x, y, width: w, height: h };
+    let rect = Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    };
     f.render_widget(ratatui::widgets::Clear, rect);
 
     let block = Block::default()
@@ -5733,7 +5737,10 @@ fn draw_confirm_modal(f: &mut Frame, area: Rect, _app: &App) {
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     lines.push(Line::from(Span::styled(
-        format!(" ⛨ Confirmation requise — action destructive [{}] ", p.risk.label()),
+        format!(
+            " ⛨ Confirmation requise — action destructive [{}] ",
+            p.risk.label()
+        ),
         Style::default().fg(accent).add_modifier(Modifier::BOLD),
     )));
     lines.push(Line::from(""));
@@ -5765,14 +5772,18 @@ fn draw_confirm_modal(f: &mut Frame, area: Rect, _app: &App) {
     lines.push(Line::from(vec![
         Span::styled(
             " Dry-run (d) ",
-            Style::default().fg(Color::Rgb(255, 255, 255)).bg(Color::Rgb(31, 111, 235)),
+            Style::default()
+                .fg(Color::Rgb(255, 255, 255))
+                .bg(Color::Rgb(31, 111, 235)),
         ),
         Span::raw("  "),
         Span::styled(" Annuler (n) ", Style::default().fg(risk::palette::TEXT)),
         Span::raw("  "),
         Span::styled(
             " Confirmer (y) ",
-            Style::default().fg(Color::Rgb(255, 255, 255)).bg(Color::Rgb(35, 134, 54)),
+            Style::default()
+                .fg(Color::Rgb(255, 255, 255))
+                .bg(Color::Rgb(35, 134, 54)),
         ),
         Span::raw("  Échap = annuler"),
     ]));
@@ -5783,10 +5794,7 @@ fn draw_confirm_modal(f: &mut Frame, area: Rect, _app: &App) {
         width: rect.width.saturating_sub(4),
         height: rect.height.saturating_sub(2),
     };
-    f.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: false }),
-        inner,
-    );
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 /// Dessine l'overlay `/zer0build`.
@@ -6305,15 +6313,17 @@ fn build_header_info(app: &App) -> header::HeaderInfo {
         .as_ref()
         .map(|m| m.id.clone())
         .unwrap_or_default();
-    let tool_calls = app.session_meta.as_ref().map(|m| m.tool_call_count).unwrap_or(0);
+    let tool_calls = app
+        .session_meta
+        .as_ref()
+        .map(|m| m.tool_call_count)
+        .unwrap_or(0);
     let workspace = std::env::current_dir()
         .ok()
         .and_then(|p| p.to_str().map(|s| s.to_string()))
         .unwrap_or_else(|| "~".into());
     let module = app.active_fun_module.clone().or_else(|| {
-        if app.mode == crate::fun::Mode::Radio
-            || app.side_mode == Some(crate::fun::Mode::Radio)
-        {
+        if app.mode == crate::fun::Mode::Radio || app.side_mode == Some(crate::fun::Mode::Radio) {
             Some("radio".to_string())
         } else {
             None
@@ -7348,7 +7358,10 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &mut App) {
 
     // F3 Read/Write : vert si écriture active, gris sinon.
     let f3 = if app.read_write {
-        Style::default().fg(theme::success()).bg(bg_dark).add_modifier(Modifier::BOLD)
+        Style::default()
+            .fg(theme::success())
+            .bg(bg_dark)
+            .add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(theme::dim()).bg(bg_dark)
     };
@@ -7363,7 +7376,10 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &mut App) {
             .bg(bg_dark)
             .add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(theme::success()).bg(bg_dark).add_modifier(Modifier::BOLD)
+        Style::default()
+            .fg(theme::success())
+            .bg(bg_dark)
+            .add_modifier(Modifier::BOLD)
     };
 
     let spans: Vec<Span> = vec![

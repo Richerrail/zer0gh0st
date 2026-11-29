@@ -399,7 +399,10 @@ fn reason_label(r: EndReason) -> &'static str {
 pub fn cli_list() -> anyhow::Result<()> {
     let sessions = list_sessions();
     if sessions.is_empty() {
-        println!("Aucune session persistée (dossier {}).", session_dir_root().display());
+        println!(
+            "Aucune session persistée (dossier {}).",
+            session_dir_root().display()
+        );
         return Ok(());
     }
     println!("SESSIONS RÉCENTES");
@@ -420,7 +423,11 @@ pub fn cli_list() -> anyhow::Result<()> {
 }
 
 fn short_id(id: &str) -> String {
-    id.strip_prefix("sess_").unwrap_or(id).chars().take(10).collect()
+    id.strip_prefix("sess_")
+        .unwrap_or(id)
+        .chars()
+        .take(10)
+        .collect()
 }
 
 /// Horodatage courant : `(sess_<YYYYMMDD>T<HHMMSS>_<hex>, rfc3339)`.
@@ -478,9 +485,8 @@ pub fn create_session(
         let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
     }
     // Verrou exclusif (brief §9) : un nouveau dossier est toujours libre.
-    let lock = try_lock(&dir).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::AlreadyExists, "session déjà verrouillée")
-    })?;
+    let lock = try_lock(&dir)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "session déjà verrouillée"))?;
     let tpath = dir.join("transcript.jsonl");
     let mut writer = TranscriptWriter::create(&tpath)?;
     writer.append(&SessionEvent::Header {
@@ -521,13 +527,12 @@ pub fn save_meta(meta: &SessionMeta) {
 }
 
 /// Termine proprement une session : Closed + meta à jour (atomique).
-pub fn close_session(
-    writer: &mut TranscriptWriter,
-    meta: &mut SessionMeta,
-    reason: EndReason,
-) {
+pub fn close_session(writer: &mut TranscriptWriter, meta: &mut SessionMeta, reason: EndReason) {
     let (_, ts) = now_stamp();
-    let _ = writer.append(&SessionEvent::Closed { ts: ts.clone(), reason });
+    let _ = writer.append(&SessionEvent::Closed {
+        ts: ts.clone(),
+        reason,
+    });
     meta.updated_at = ts.clone();
     meta.ended_at = Some(ts);
     meta.end_reason = reason;
@@ -609,7 +614,13 @@ pub fn purge(current_id: &str, cfg: &RetentionConfig) -> Vec<String> {
                 .and_then(|d| serde_json::from_str::<SessionMeta>(&d).ok())
                 .map(|m| m.updated_at)
                 .unwrap_or_default();
-            ents.push(Ent { id, dir, size, empty, updated });
+            ents.push(Ent {
+                id,
+                dir,
+                size,
+                empty,
+                updated,
+            });
         }
     }
 
@@ -793,7 +804,10 @@ mod tests {
             purge_empty: false,
         };
         let removed = purge(current, &cfg);
-        assert!(root.join(current).exists(), "la session courante n'est jamais purgée");
+        assert!(
+            root.join(current).exists(),
+            "la session courante n'est jamais purgée"
+        );
         assert_eq!(removed.len(), 3, "3 sessions purgées pour max_sessions=2");
         assert!(root.join("purge.log").exists());
         assert!(!removed.iter().any(|r| r == current));
@@ -828,8 +842,11 @@ mod tests {
             cwd: None,
         })
         .unwrap();
-        w.append(&SessionEvent::ToolCallStarted { ts: "t2".into(), id: "a".into() })
-            .unwrap();
+        w.append(&SessionEvent::ToolCallStarted {
+            ts: "t2".into(),
+            id: "a".into(),
+        })
+        .unwrap();
         w.append(&SessionEvent::ToolCallFinished {
             ts: "t3".into(),
             id: "a".into(),
@@ -853,8 +870,11 @@ mod tests {
         let dir = tmp();
         let path = dir.join("t.jsonl");
         let mut w = TranscriptWriter::create(&path).unwrap();
-        w.append(&SessionEvent::Note { ts: "t".into(), content: "ok".into() })
-            .unwrap();
+        w.append(&SessionEvent::Note {
+            ts: "t".into(),
+            content: "ok".into(),
+        })
+        .unwrap();
         // Ligne tronquée (simule un crash en pleine écriture).
         let mut f = OpenOptions::new().append(true).open(&path).unwrap();
         f.write_all(b"{\"type\":\"Note\",\"ts\":\"t\"").unwrap();
@@ -882,8 +902,11 @@ mod tests {
             cwd: None,
         })
         .unwrap();
-        w.append(&SessionEvent::ToolCallStarted { ts: "t".into(), id: "x".into() })
-            .unwrap();
+        w.append(&SessionEvent::ToolCallStarted {
+            ts: "t".into(),
+            id: "x".into(),
+        })
+        .unwrap();
         let (events, _) = load_events(&path).unwrap();
         let r = replay(&events);
         assert_eq!(r.state.tool_status[0].1, "failed:interrompu");

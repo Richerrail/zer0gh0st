@@ -92,7 +92,12 @@ fn box_lines(
             let content: String = wrapped.spans.iter().map(|s| s.content.as_ref()).collect();
             let pad = inner.saturating_sub(content.chars().count());
             let mut spans = vec![Span::styled("│", bg(Style::default().fg(border_color)))];
-            spans.extend(wrapped.spans.into_iter().map(|s| Span::styled(s.content, bg(s.style))));
+            spans.extend(
+                wrapped
+                    .spans
+                    .into_iter()
+                    .map(|s| Span::styled(s.content, bg(s.style))),
+            );
             if pad > 0 {
                 spans.push(Span::styled(" ".repeat(pad), bg(Style::default())));
             }
@@ -122,7 +127,11 @@ fn build_content(info: &SidebarInfo, w: u16, focus: Option<usize>) -> Vec<Line<'
     };
     let blue = ratatui::style::Color::Rgb(88, 166, 255);
     let border_for = |i: usize, base: ratatui::style::Color| {
-        if focus == Some(i) { blue } else { base }
+        if focus == Some(i) {
+            blue
+        } else {
+            base
+        }
     };
 
     // 1) Provider (index 0, toujours).
@@ -145,7 +154,10 @@ fn build_content(info: &SidebarInfo, w: u16, focus: Option<usize>) -> Vec<Line<'
     let prov_body = vec![
         Line::from(vec![
             Span::styled("◉ ", bg(Style::default().fg(palette::BLUE))),
-            Span::styled(info.provider.clone(), bg(Style::default().fg(palette::TEXT))),
+            Span::styled(
+                info.provider.clone(),
+                bg(Style::default().fg(palette::TEXT)),
+            ),
             Span::styled("  ▾", bg(Style::default().fg(palette::MUTED))),
             Span::raw(" "),
             badge,
@@ -175,12 +187,14 @@ fn build_content(info: &SidebarInfo, w: u16, focus: Option<usize>) -> Vec<Line<'
                     bg(Style::default().fg(palette::MUTED)),
                 ),
             ]),
-            Line::from(vec![
-                Span::styled("( o.o )  ", bg(Style::default().fg(PURPLE))),
-            ]),
-            Line::from(vec![
-                Span::styled(" > ^ <   ", bg(Style::default().fg(PURPLE))),
-            ]),
+            Line::from(vec![Span::styled(
+                "( o.o )  ",
+                bg(Style::default().fg(PURPLE)),
+            )]),
+            Line::from(vec![Span::styled(
+                " > ^ <   ",
+                bg(Style::default().fg(PURPLE)),
+            )]),
         ];
         push_panel(box_lines(
             "✿ zer0chan",
@@ -223,19 +237,28 @@ fn build_content(info: &SidebarInfo, w: u16, focus: Option<usize>) -> Vec<Line<'
 }
 
 /// Dessine la sidebar scrollable. Retourne le max_scroll (pour l'état).
-pub fn draw_bottom(f: &mut Frame, area: Rect, info: &SidebarInfo, scroll: u16, focus: Option<usize>) -> u16 {
+pub fn draw_bottom(
+    f: &mut Frame,
+    area: Rect,
+    info: &SidebarInfo,
+    scroll: u16,
+    focus: Option<usize>,
+) -> u16 {
     draw(f, area, info, scroll, focus)
 }
 
-pub fn draw(f: &mut Frame, area: Rect, info: &SidebarInfo, scroll: u16, focus: Option<usize>) -> u16 {
+pub fn draw(
+    f: &mut Frame,
+    area: Rect,
+    info: &SidebarInfo,
+    scroll: u16,
+    focus: Option<usize>,
+) -> u16 {
     let content = build_content(info, area.width, focus);
     let total = content.len() as u16;
     let max = total.saturating_sub(area.height);
 
-    f.render_widget(
-        Paragraph::new(content).scroll((scroll.min(max), 0)),
-        area,
-    );
+    f.render_widget(Paragraph::new(content).scroll((scroll.min(max), 0)), area);
 
     // Indicateurs dégradés (haut/bas) si dépassement.
     if max > 0 {
@@ -267,8 +290,7 @@ pub fn draw(f: &mut Frame, area: Rect, info: &SidebarInfo, scroll: u16, focus: O
         let thumb_h = ((area.height as i64 * area.height as i64) / (total as i64).max(1))
             .clamp(1, track_h) as u16;
         let max_i = max as i64;
-        let thumb_y = area.y
-            + ((scroll as i64 * (track_h - thumb_h as i64)) / max_i.max(1)) as u16;
+        let thumb_y = area.y + ((scroll as i64 * (track_h - thumb_h as i64)) / max_i.max(1)) as u16;
         let bar_x = area.x + area.width.saturating_sub(1);
         for dy in 0..thumb_h {
             let y = thumb_y + dy;
@@ -278,7 +300,12 @@ pub fn draw(f: &mut Frame, area: Rect, info: &SidebarInfo, scroll: u16, focus: O
                         "│",
                         Style::default().fg(palette::BORDER),
                     ))),
-                    Rect { x: bar_x, y, width: 1, height: 1 },
+                    Rect {
+                        x: bar_x,
+                        y,
+                        width: 1,
+                        height: 1,
+                    },
                 );
             }
         }

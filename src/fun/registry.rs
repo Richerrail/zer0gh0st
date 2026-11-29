@@ -119,7 +119,7 @@ impl FunRegistry {
         let path = self.modules_dir.join(format!("{}.so", name));
 
         // Introuvable sous `<name>.so` : on cherche un .so dont le meta.name
-            // correspond (tolère les noms de fichiers `zer0fun_<name>.so`).
+        // correspond (tolère les noms de fichiers `zer0fun_<name>.so`).
         let path = if path.exists() {
             path
         } else {
@@ -137,7 +137,13 @@ impl FunRegistry {
                     }
                 }
             }
-            found.ok_or_else(|| anyhow!("module '{}' non trouvé dans {}", name, self.modules_dir.display()))?
+            found.ok_or_else(|| {
+                anyhow!(
+                    "module '{}' non trouvé dans {}",
+                    name,
+                    self.modules_dir.display()
+                )
+            })?
         };
 
         self.load_module(&path)?;

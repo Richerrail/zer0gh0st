@@ -38,7 +38,12 @@ pub struct ToolCard {
 }
 
 impl ToolCard {
-    pub fn new(id: impl Into<String>, verb: impl Into<String>, target: impl Into<String>, risk: RiskLevel) -> Self {
+    pub fn new(
+        id: impl Into<String>,
+        verb: impl Into<String>,
+        target: impl Into<String>,
+        risk: RiskLevel,
+    ) -> Self {
         Self {
             id: id.into(),
             verb: verb.into(),
@@ -75,12 +80,17 @@ pub fn build_card_body(call: &ToolCard) -> Vec<Line<'static>> {
 
     // Header : icône + verbe + cible + badge + statut.
     body.push(Line::from(vec![
-        Span::styled(format!(" {} ", call.risk.icon()), Style::default().fg(accent)),
+        Span::styled(
+            format!(" {} ", call.risk.icon()),
+            Style::default().fg(accent),
+        ),
         Span::styled(call.verb.clone(), Style::default().fg(palette::MUTED)),
         Span::raw(" "),
         Span::styled(
             call.target.clone(),
-            Style::default().fg(palette::TEXT).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette::TEXT)
+                .add_modifier(Modifier::BOLD),
         ),
         Span::raw("  "),
         badge_span(call.risk),
@@ -102,7 +112,9 @@ pub fn build_card_body(call: &ToolCard) -> Vec<Line<'static>> {
     }
     for line in &call.preview {
         let style = if line.starts_with('+') {
-            Style::default().fg(palette::GREEN).bg(Color::Rgb(18, 38, 26))
+            Style::default()
+                .fg(palette::GREEN)
+                .bg(Color::Rgb(18, 38, 26))
         } else if line.starts_with('-') {
             Style::default().fg(palette::RED).bg(Color::Rgb(45, 19, 21))
         } else {
@@ -168,7 +180,8 @@ pub fn render_card_lines(call: &ToolCard, width: u16) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     for body_line in build_card_body(call) {
         for row in wrap_line_styled(&body_line, inner_w) {
-            let mut spans: Vec<Span<'static>> = vec![Span::styled("▎", Style::default().fg(accent))];
+            let mut spans: Vec<Span<'static>> =
+                vec![Span::styled("▎", Style::default().fg(accent))];
             spans.extend(row.spans);
             out.push(Line::from(spans));
         }
@@ -213,7 +226,9 @@ fn buttons_line(call: &ToolCard) -> Line<'static> {
             if call.risk.is_destructive() {
                 spans.push(Span::styled(
                     " [ Dry-run d'abord ] ",
-                    Style::default().fg(Color::Rgb(255, 255, 255)).bg(Color::Rgb(31, 111, 235)),
+                    Style::default()
+                        .fg(Color::Rgb(255, 255, 255))
+                        .bg(Color::Rgb(31, 111, 235)),
                 ));
                 spans.push(Span::raw(" "));
             }
@@ -224,7 +239,9 @@ fn buttons_line(call: &ToolCard) -> Line<'static> {
             spans.push(Span::raw(" "));
             spans.push(Span::styled(
                 " [ Confirmer ] ",
-                Style::default().fg(Color::Rgb(255, 255, 255)).bg(Color::Rgb(35, 134, 54)),
+                Style::default()
+                    .fg(Color::Rgb(255, 255, 255))
+                    .bg(Color::Rgb(35, 134, 54)),
             ));
         }
         ToolCallStatus::Done { .. } | ToolCallStatus::Failed(_) => {

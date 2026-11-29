@@ -53,7 +53,11 @@ impl Default for HeaderInfo {
 }
 
 fn short_session(id: &str) -> String {
-    id.strip_prefix("sess_").unwrap_or(id).chars().take(14).collect()
+    id.strip_prefix("sess_")
+        .unwrap_or(id)
+        .chars()
+        .take(14)
+        .collect()
 }
 
 const PURPLE: ratatui::style::Color = ratatui::style::Color::Rgb(188, 140, 255);
@@ -64,7 +68,10 @@ fn badge(text: &str, fg: ratatui::style::Color, filled: bool) -> Span<'static> {
     if filled {
         Span::styled(
             format!(" {text} "),
-            Style::default().fg(fg).bg(palette::PANEL).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(fg)
+                .bg(palette::PANEL)
+                .add_modifier(Modifier::BOLD),
         )
     } else {
         Span::styled(format!(" {text} "), Style::default().fg(palette::MUTED))
@@ -84,7 +91,9 @@ pub fn draw(f: &mut Frame, area: Rect, info: &HeaderInfo) -> Option<Rect> {
     let mut left: Vec<Span<'static>> = vec![Span::raw(" ")];
     left.push(Span::styled(
         "zer0gh0st",
-        Style::default().fg(palette::TEXT).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(palette::TEXT)
+            .add_modifier(Modifier::BOLD),
     ));
     let sid = short_session(&info.session_id);
     if !sid.is_empty() {
@@ -101,12 +110,20 @@ pub fn draw(f: &mut Frame, area: Rect, info: &HeaderInfo) -> Option<Rect> {
         right.push(badge(&format!("⚛ {m}"), palette::BLUE, true));
     }
     right.push(badge(
-        if info.zc_on { "🌸 zer0chan" } else { "🌸 zer0chan · F8" },
+        if info.zc_on {
+            "🌸 zer0chan"
+        } else {
+            "🌸 zer0chan · F8"
+        },
         PURPLE,
         info.zc_on,
     ));
     right.push(badge(
-        if info.mic_on { "📣 micro" } else { "📣 micro · F10" },
+        if info.mic_on {
+            "📣 micro"
+        } else {
+            "📣 micro · F10"
+        },
         if info.mic_on { GREEN } else { RED },
         info.mic_on,
     ));
@@ -157,7 +174,11 @@ pub fn draw_sub(f: &mut Frame, area: Rect, info: &HeaderInfo) {
         Span::styled(info.workspace.clone(), Style::default().fg(palette::DIM)),
         Span::styled("  ·  branche ", Style::default().fg(palette::MUTED)),
         Span::styled(
-            if info.branch.is_empty() { "—" } else { &info.branch },
+            if info.branch.is_empty() {
+                "—"
+            } else {
+                &info.branch
+            },
             Style::default().fg(palette::DIM),
         ),
     ]);
@@ -168,7 +189,11 @@ pub fn draw_sub(f: &mut Frame, area: Rect, info: &HeaderInfo) {
             "{} tool calls · {} approuvés · {} erreur ",
             info.tool_calls, info.approved, info.errors
         ),
-        Style::default().fg(if info.errors > 0 { palette::RED } else { palette::GREEN }),
+        Style::default().fg(if info.errors > 0 {
+            palette::RED
+        } else {
+            palette::GREEN
+        }),
     ));
     f.render_widget(
         Paragraph::new(right).alignment(ratatui::layout::Alignment::Right),

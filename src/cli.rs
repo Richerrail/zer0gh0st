@@ -650,9 +650,10 @@ pub async fn entry() -> Result<()> {
                         .iter()
                         .map(|(role, content)| match role.as_str() {
                             "user" => crate::agent::history::ChatMessage::user(content.clone()),
-                            "assistant" => {
-                                crate::agent::history::ChatMessage::assistant(content.clone(), vec![])
-                            }
+                            "assistant" => crate::agent::history::ChatMessage::assistant(
+                                content.clone(),
+                                vec![],
+                            ),
                             _ => crate::agent::history::ChatMessage::notice(content.clone()),
                         })
                         .collect();

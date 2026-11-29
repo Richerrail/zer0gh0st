@@ -79,7 +79,9 @@ fn redact_prefixed(s: &str, prefix: &str) -> String {
 
 fn redact_assignments(s: &str) -> String {
     // Repère `key = value` / `key: value` où key ∈ {api_key, token, secret, password}.
-    let keys = ["api_key", "apikey", "api-key", "token", "secret", "password"];
+    let keys = [
+        "api_key", "apikey", "api-key", "token", "secret", "password",
+    ];
     let mut out = s.to_string();
     for k in keys {
         out = redact_one_assignment(&out, k);

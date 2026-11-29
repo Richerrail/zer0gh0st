@@ -231,7 +231,7 @@ impl Radio {
             Block::default().style(Style::default().bg(Color::Rgb(6, 10, 16))),
             area,
         );
-        
+
         // Le titre s'adapte à la largeur
         let block = Block::default()
             .borders(Borders::ALL)
@@ -244,16 +244,16 @@ impl Radio {
 
         let inner = block.inner(area);
         f.render_widget(block, area);
-        
+
         if inner.height < 4 {
             return;
         }
-        
+
         let list_w = inner.width.saturating_sub(2) as usize;
 
         // Responsive Layout : si la zone est trop petite, on cache le visualiseur
         let show_bars = inner.height >= 12 && inner.width >= 20;
-        
+
         let chunks = if show_bars {
             // Si on a de la place, on utilise des pourcentages (60% liste, 40% bars)
             Layout::default()
@@ -289,7 +289,7 @@ impl Radio {
                 ListItem::new(label)
             })
             .collect();
-            
+
         let list =
             List::new(items).highlight_style(Style::default().fg(Color::Black).bg(Color::Magenta));
         let mut state = ListState::default();
@@ -301,7 +301,7 @@ impl Radio {
             let width = chunks[1].width.saturating_sub(2) as usize;
             let height = chunks[1].height.saturating_sub(1) as usize;
             let bars = (width / 2).max(1); // Garde-fou si la largeur est minuscule
-            
+
             let mut rows: Vec<Line> = Vec::with_capacity(height);
             for row in (0..height).rev() {
                 let mut spans: Vec<Span> = Vec::new();
@@ -315,14 +315,14 @@ impl Radio {
             }
             f.render_widget(Paragraph::new(rows).alignment(Alignment::Left), chunks[1]);
         }
-        
+
         // 3. Affichage du statut (en bas de la liste si pas de bars, ou en bas des bars)
         let status = match (&self.now, &self.error) {
             (Some(n), _) => format!("♪ {n}"),
             (None, Some(e)) => e.clone(),
             _ => "(arrêté)".to_string(),
         };
-        
+
         let status_area = if show_bars {
             // Juste en dessous des bars
             Rect {
@@ -340,11 +340,11 @@ impl Radio {
                 height: 1,
             }
         };
-        
+
         f.render_widget(
             Paragraph::new(truncate(&status, status_area.width as usize))
                 .style(Style::default().fg(Color::Cyan)),
-            status_area
+            status_area,
         );
     }
 }

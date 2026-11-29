@@ -170,9 +170,8 @@ mod tests {
         let _g = crate::confirm::test_lock();
         attach_ui();
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let handle = rt.spawn(async {
-            request("code_exec", "rm -rf x", RiskLevel::Shell, None, None).await
-        });
+        let handle = rt
+            .spawn(async { request("code_exec", "rm -rf x", RiskLevel::Shell, None, None).await });
         rt.block_on(async {
             for _ in 0..100 {
                 if view().is_some() {
