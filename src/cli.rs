@@ -56,6 +56,18 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     resume: bool,
 
+    /// Reprendre la session persistée la plus récente (brief PERSISTANCE.md).
+    #[arg(long = "continue", default_value_t = false)]
+    continue_session: bool,
+
+    /// Reprendre la session persistée dont l'id commence par ce préfixe.
+    #[arg(long = "resume-id", value_name = "PREFIX")]
+    resume_id: Option<String>,
+
+    /// Lister les sessions persistées récentes (texte, utilisable en pipe).
+    #[arg(long = "list-sessions", default_value_t = false)]
+    list_sessions: bool,
+
     /// Run a single prompt headlessly, print the answer, then exit.
     #[arg(long)]
     once: Option<String>,
@@ -616,6 +628,63 @@ pub async fn entry() -> Result<()> {
     }
     ensure_vault();
 
+    // Persistance de session (brief PERSISTANCE.md) : --list-sessions,
+    // --continue, --resume-id <prefix>. Ces flags agissent avant le TUI.
+    if cli.list_sessions {
+        return crate::session::cli_list();
+    }
+    let mut resume_messages: Vec<crate::agent::history::ChatMessage> = Vec::new();
+    let mut resume_notice: Option<String> = None;
+    if cli.continue_session || cli.resume_id.is_some() {
+        let resolved: Result<String, Vec<String>> = if cli.continue_session {
+            crate::session::find_latest_id().ok_or_else(Vec::new)
+        } else {
+            crate::session::find_by_prefix(cli.resume_id.as_deref().unwrap_or(""))
+        };
+        match resolved {
+            Ok(id) => match crate::session::load_and_replay(&id) {
+                Ok(r) => {
+                    resume_messages = r
+                        .state
+                        .messages
+                        .iter()
+                        .map(|(role, content)| match role.as_str() {
+                            "user" => crate::agent::history::ChatMessage::user(content.clone()),
+                            "assistant" => crate::agent::history::ChatMessage::assistant(
+                                content.clone(),
+                                vec![],
+                            ),
+                            _ => crate::agent::history::ChatMessage::notice(content.clone()),
+                        })
+                        .collect();
+                    let reason = if r.truncated {
+                        "⚠ session non terminée proprement"
+                    } else {
+                        "⛨ session reprise"
+                    };
+                    resume_notice = Some(format!(
+                        "{reason} — {} · {} message(s) · {} outil(s)",
+                        id,
+                        r.state.message_count,
+                        r.state.tool_status.len()
+                    ));
+                }
+                Err(e) => {
+                    eprintln!("session '{id}' illisible : {e}");
+                    std::process::exit(2);
+                }
+            },
+            Err(cands) if cands.is_empty() => {
+                eprintln!("aucune session persistée à reprendre");
+                std::process::exit(2);
+            }
+            Err(cands) => {
+                eprintln!("préfixe ambigu, sessions candidates : {}", cands.join(", "));
+                std::process::exit(2);
+            }
+        }
+    }
+
     let explicit_system = cli.system_prompt.is_some();
     let mut system = cli
         .system_prompt
@@ -686,6 +755,8 @@ pub async fn entry() -> Result<()> {
         options,
         cli.allow_exec,
         cli.resume,
+        resume_messages,
+        resume_notice,
     )
     .await
 }

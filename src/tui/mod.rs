@@ -1,15 +1,21 @@
 mod banner;
 mod blueprint;
+mod cards;
+mod context_panel;
+mod header;
 mod menu;
 mod neon;
 mod picker;
 mod provider_add;
+mod rainbow;
+pub mod risk;
+mod sidebar;
 mod whale;
 mod wizard;
 
 use anyhow::Result;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Position, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
@@ -164,8 +170,37 @@ pub struct App {
     pub fun_registry: Option<crate::fun::FunRegistry>,
     /// Module fun dynamique actif (nom du module).
     pub active_fun_module: Option<String>,
+    /// Menu `/fun` ouvert dans le side-mode (list / reload / open).
+    pub fun_menu: bool,
+    /// Sélection courante dans le menu `/fun open`.
+    pub fun_menu_sel: usize,
     /// Overlay `/zer0build` (aide et gestion des modules).
     pub zer0build_overlay: bool,
+    /// Modal de confirmation d'action destructive (brief §9) ouvert.
+    pub confirm_mode: bool,
+    /// Écrivain de session persistée (None si désactivé).
+    pub session_writer: Option<crate::session::TranscriptWriter>,
+    /// Métadonnées de la session courante.
+    pub session_meta: Option<crate::session::SessionMeta>,
+    /// Tampon du texte assistant en cours de streaming (pour Message).
+    pub session_assistant_buf: String,
+    /// Id du dernier tool call proposé (pour le Finished).
+    pub session_last_tool_id: String,
+    /// Verrou exclusif de la session courante (brief §9).
+    pub session_lock: Option<crate::session::LockGuard>,
+    /// Bandeau de reprise à auto-masquer après 5 s (index message + instant).
+    pub resume_notice: Option<(usize, std::time::Instant)>,
+    /// Dirty flag pour le rendu incrémental (ne dessiner que si changé/animé).
+    pub dirty: bool,
+    /// Cartes de tool call par index de message (rendu coloré dans le transcript).
+    pub card_by_msg: std::collections::HashMap<usize, cards::ToolCard>,
+    /// Scroll de la sidebar (indépendant du transcript).
+    pub sidebar_scroll: u16,
+    /// Scroll max de la sidebar (renvoyé par le rendu).
+    pub sidebar_max: u16,
+    /// Focus clavier sur la sidebar (Tab) + index du panneau sélectionné.
+    pub focus_sidebar: bool,
+    pub sidebar_sel: usize,
     /// Zone écran du panneau 0file (molette / clics).
     pub file_rect: Rect,
     /// Zone écran du panneau zer0CL (molette).
@@ -188,6 +223,8 @@ pub struct App {
     pub vote_starred: Option<bool>,
     /// Zones cliquables des pouces (bas-droite de l'écran principal).
     pub btn_vote_up: Option<Rect>,
+    /// Rect du bouton STOP du header (clic souris d'urgence).
+    pub btn_stop: Option<Rect>,
     pub btn_vote_down: Option<Rect>,
     /// Sélection souris (texte affiché à l'écran).
     pub sel_anchor: Option<(u16, u16)>,
@@ -272,6 +309,7 @@ impl App {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     settings: Settings,
     system: String,
@@ -279,6 +317,8 @@ pub async fn run(
     options: ChatOptions,
     allow_exec: bool,
     resume: bool,
+    resume_messages: Vec<ChatMessage>,
+    resume_notice: Option<String>,
 ) -> Result<()> {
     let system = crate::enrich_system(system);
     let g_initial = config::load_global();
@@ -290,6 +330,9 @@ pub async fn run(
         }
     };
     let mut terminal = ratatui::init();
+    // Active les confirmations interactives (brief §9). Sans ça, le moteur
+    // refuse toute action destructive (retourne Cancel).
+    crate::confirm::attach_ui();
     let _ = crossterm::execute!(
         std::io::stdout(),
         crossterm::event::EnableMouseCapture,
@@ -379,7 +422,22 @@ pub async fn run(
         term_rect: Rect::default(),
         fun_registry: crate::fun::FunRegistry::new(None, true).ok(),
         active_fun_module: None,
+        fun_menu: false,
+        fun_menu_sel: 0,
         zer0build_overlay: false,
+        confirm_mode: false,
+        session_writer: None,
+        session_meta: None,
+        session_assistant_buf: String::new(),
+        session_last_tool_id: String::new(),
+        session_lock: None,
+        resume_notice: None,
+        dirty: true,
+        card_by_msg: std::collections::HashMap::new(),
+        sidebar_scroll: 0,
+        sidebar_max: 0,
+        focus_sidebar: false,
+        sidebar_sel: 0,
         focus_panel: false,
         kb_auto: true,
         history: Vec::new(),
@@ -391,6 +449,7 @@ pub async fn run(
         vote_stars: None,
         vote_starred: None,
         btn_vote_up: None,
+        btn_stop: None,
         btn_vote_down: None,
         sel_anchor: None,
         sel_head: None,
@@ -514,6 +573,56 @@ pub async fn run(
         ));
     }
 
+    // Reprise d'une session persistée (brief PERSISTANCE.md) : on réaffiche le
+    // transcript rejoué (display uniquement — le contexte modèle repart neuf,
+    // compromis assumé pour ne pas réinjecter des tool messages orphelins).
+    if !resume_messages.is_empty() {
+        app.messages = resume_messages;
+        app.display_mark = app.messages.len();
+        if let Some(notice) = resume_notice {
+            app.messages.push(ChatMessage::notice(notice));
+            app.resume_notice = Some((app.messages.len() - 1, std::time::Instant::now()));
+        }
+    }
+
+    // Crée la session persistée (brief PERSISTANCE.md) : dossier + Header +
+    // meta.json. Chaque événement du tour est ensuite appendé (apply_ui).
+    {
+        let workspace = std::env::current_dir()
+            .ok()
+            .and_then(|p| p.to_str().map(|s| s.to_string()))
+            .unwrap_or_else(|| "~".into());
+        let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
+        let model = app.active_endpoint.clone();
+        match crate::session::create_session(&workspace, "", &user, &model) {
+            Ok((id, writer, meta, lock)) => {
+                app.session_writer = Some(writer);
+                app.session_meta = Some(meta);
+                app.session_lock = Some(lock);
+                app.messages.push(ChatMessage::notice(format!(
+                    "💾 session {id} — transcript persisté (reprise : --continue)"
+                )));
+                // Purge de rétention en arrière-plan (brief §7.3), non bloquante.
+                let cur = id.clone();
+                let ui = ui_tx.clone();
+                tokio::spawn(async move {
+                    let removed = crate::session::purge(&cur, &Default::default());
+                    if !removed.is_empty() {
+                        let _ = ui.send(UiEvent::Info(format!(
+                            "🧹 {} session(s) purgée(s) (rétention)",
+                            removed.len()
+                        )));
+                    }
+                });
+            }
+            Err(e) => {
+                app.messages.push(ChatMessage::notice(format!(
+                    "⚠ persistance indisponible : {e}"
+                )));
+            }
+        }
+    }
+
     probe_context(&app, &ui_tx);
 
     // Vote : au tout premier lancement, on propose de connecter GitHub (une
@@ -535,6 +644,13 @@ pub async fn run(
 
     let result = event_loop(&mut terminal, &mut app, &mut input_rx, &mut ui_rx, &ui_tx).await;
 
+    // Termine proprement la session persistée (Closed + meta atomique).
+    if let (Some(mut w), Some(mut meta)) = (app.session_writer.take(), app.session_meta.take()) {
+        crate::session::close_session(&mut w, &mut meta, crate::session::EndReason::Clean);
+    }
+
+    // Plus de confirmations interactives après la TUI (répond Cancel au pending).
+    crate::confirm::detach_ui();
     let _ = crossterm::execute!(
         std::io::stdout(),
         crossterm::event::DisableMouseCapture,
@@ -564,7 +680,20 @@ async fn event_loop(
             apply_ui(ev, app, ui_tx);
         }
 
-        terminal.draw(|f| draw(f, app))?;
+        // Rendu incrémental (brief §5) : ne dessine que si l'état a changé
+        // (dirty) ou si quelque chose s'anime. Au repos → 0 redraw, CPU ~0.
+        let animating = app.streaming
+            || app.mode != crate::fun::Mode::Chat
+            || app.side_mode.is_some()
+            || app.zc.on
+            || app.task_view.is_some()
+            || app.whale.is_some()
+            || !app.code_exec
+            || app.resume_notice.is_some();
+        if app.dirty || animating {
+            terminal.draw(|f| draw(f, app))?;
+            app.dirty = false;
+        }
 
         tokio::select! {
             maybe = input_rx.recv() => {
@@ -585,9 +714,24 @@ async fn event_loop(
                 // Animation « baleine deepseek » en cours.
                 || app.whale.is_some()
                 // Clignotement de l'avertissement F4 (shell désarmé).
-                || !app.code_exec =>
+                || !app.code_exec
+                // Clignotement F4 pendant une confirmation en attente.
+                || app.confirm_mode
+                // Bandeau de reprise : garde le ticker actif 5 s pour l'auto-masquer.
+                || app.resume_notice.is_some() =>
             {
                 app.anim_phase = app.anim_phase.wrapping_add(6);
+                // Auto-masquage du bandeau de reprise après 5 s (brief §6.3).
+                if let Some((idx, t0)) = app.resume_notice {
+                    if t0.elapsed() >= Duration::from_secs(5) {
+                        if app.messages.get(idx).map(|m| m.role == "notice").unwrap_or(false) {
+                            app.messages.remove(idx);
+                            app.chat_cache.clear();
+                            app.chat_cache_len = usize::MAX;
+                        }
+                        app.resume_notice = None;
+                    }
+                }
                 // L'animation de la baleine se termine toute seule : on la retire
                 // pour que le ticker (`if … || app.whale.is_some()`) s'arrête.
                 if app.whale.as_ref().is_some_and(|w| w.done()) {
@@ -686,6 +830,7 @@ async fn event_loop(
 /// Applique un `UiEvent`. `Voice` a un effet de bord (il envoie le message),
 /// d'où ce point d'entrée unique partagé par la boucle et la coalescence.
 fn apply_ui(ev: UiEvent, app: &mut App, ui_tx: &UnboundedSender<UiEvent>) {
+    app.dirty = true;
     match ev {
         UiEvent::Voice(t) => {
             app.zc.state = crate::zerochan::State::Idle;
@@ -731,6 +876,7 @@ fn start_turn(app: &mut App, text: String, ui_tx: &UnboundedSender<UiEvent>) {
         }
     }
     app.conversation.push(user_msg);
+    persist_message(app, "user", &text);
     app.messages.push(ChatMessage::user(text));
     if let Some(m) = app.conversation.last() {
         let _ = crate::convo::append(m);
@@ -976,9 +1122,10 @@ fn convert_key_event(k: crossterm::event::KeyEvent) -> zer0fun_api::Event {
                 KeyEvent::Ctrl(c)
             } else if k.modifiers.contains(KeyModifiers::ALT) {
                 KeyEvent::Alt(c)
-            } else if k.modifiers.contains(KeyModifiers::SHIFT) {
-                KeyEvent::Shift(c)
             } else {
+                // SHIFT n'est PAS traduit en KeyEvent::Shift : crossterm fournit
+                // déjà le caractère majuscule dans `c` (Shift+a → 'A'). Émettre
+                // Shift('A') faisait perdre toutes les majuscules aux modules.
                 KeyEvent::Char(c)
             }
         }
@@ -1078,6 +1225,7 @@ fn handle_command(app: &mut App, text: &str, ui_tx: &UnboundedSender<UiEvent>) {
         "/recall" => cmd_recall(&args, ui_tx),
         "/forget" => handle_forget(app, &args),
         "/compact" => cmd_compact(app, ui_tx),
+        "/resume" => cmd_resume(app, &args),
         "/task" => handle_task(app, &args),
         "/work" => cmd_work(app, ui_tx),
         "/ask" => cmd_ask(app, &args, ui_tx),
@@ -1134,57 +1282,20 @@ fn handle_command(app: &mut App, text: &str, ui_tx: &UnboundedSender<UiEvent>) {
             app.side_mode = Some(crate::fun::Mode::File);
             app.focus_panel = true;
         }
-        "/panel" => {
-            app.radio.stop();
-            if let Some(t) = &app.term {
-                t.stop();
-            }
-            app.side_mode = None;
-            app.focus_panel = false;
-        }
         "/pong" => {
             app.pong = crate::fun::pong::Pong::new();
             app.mode = crate::fun::Mode::Pong;
         }
         "/fun" => {
-            // Gestion des modules fun dynamiques
+            // Trois options :
+            //  - `list`  : liste les modules présents ; ouvre le panneau latéral
+            //             avec cette liste (le panneau gère aussi la sélection).
+            //  - `reload` : recharge les modules (compile les sources si besoin).
+            //  - `open`   : liste sélectionnable des modules à ouvrir dans le
+            //             side panel (Entrée = ouvrir le module sélectionné).
+            // `/fun` seul = ouverture du panneau (identique à `list`).
             match args.first().copied() {
-                Some("list") | None => {
-                    // Liste les modules chargés
-                    if let Some(registry) = &app.fun_registry {
-                        let modules = registry.list_meta();
-                        if modules.is_empty() {
-                            app.messages.push(ChatMessage::notice(
-                                "Aucun module fun dynamique chargé.\n\
-                                Utiliser 'zer0build install' pour installer des modules.",
-                            ));
-                        } else {
-                            let mut s = String::from("Modules fun dynamiques :\n\n");
-                            for meta in modules {
-                                s.push_str(&format!(
-                                    "  {} v{} — {}\n    catégorie: {:?} | permissions: {:?}\n\n",
-                                    meta.name,
-                                    meta.version,
-                                    meta.description,
-                                    meta.category,
-                                    meta.permissions
-                                ));
-                            }
-                            s.push_str(&format!(
-                                "Répertoire: {}\n\
-                                Commandes: /<module> pour activer, /fun reload pour recharger",
-                                registry.modules_dir.display()
-                            ));
-                            app.messages.push(ChatMessage::notice(s));
-                        }
-                    } else {
-                        app.messages.push(ChatMessage::notice(
-                            "Registry de modules fun non initialisé.",
-                        ));
-                    }
-                }
                 Some("reload") => {
-                    // Recharge un module ou tous
                     if let Some(registry) = &mut app.fun_registry {
                         match args.get(1).copied() {
                             Some(name) => match registry.reload_module(name) {
@@ -1219,45 +1330,32 @@ fn handle_command(app: &mut App, text: &str, ui_tx: &UnboundedSender<UiEvent>) {
                         }
                     }
                 }
-                Some("unload") => {
-                    if let Some(name) = args.get(1).copied() {
-                        if let Some(registry) = &mut app.fun_registry {
-                            match registry.unload_module(name) {
-                                Ok(()) => {
-                                    if app.active_fun_module.as_deref() == Some(name) {
-                                        app.active_fun_module = None;
-                                    }
-                                    app.messages.push(ChatMessage::notice(format!(
-                                        "✅ Module '{}' déchargé",
-                                        name
-                                    )));
-                                }
-                                Err(e) => {
-                                    app.messages.push(ChatMessage::notice(format!(
-                                        "❌ Échec du déchargement: {}",
-                                        e
-                                    )));
-                                }
-                            }
-                        }
-                    } else {
-                        app.messages
-                            .push(ChatMessage::notice("Usage: /fun unload <nom>"));
-                    }
-                }
-                Some("dir") => {
-                    if let Some(registry) = &app.fun_registry {
-                        app.messages.push(ChatMessage::notice(format!(
-                            "Répertoire des modules: {}",
-                            registry.modules_dir.display()
-                        )));
-                    }
+                Some("list") | Some("open") | None => {
+                    // `/fun`, `/fun list` ou `/fun open` : panneau latéral avec le
+                    // menu des modules (list / sélection → Entrée ouvre).
+                    app.side_mode = Some(crate::fun::Mode::Fun);
+                    app.fun_menu = true;
+                    app.fun_menu_sel = 0;
+                    app.focus_panel = true;
                 }
                 Some(_) => {
-                    app.messages.push(ChatMessage::notice(
-                        "Usage: /fun [list|reload [nom]|unload <nom>|dir]",
-                    ));
+                    app.messages
+                        .push(ChatMessage::notice("Usage: /fun [list|reload|open]"));
                 }
+            }
+        }
+        "/panel" => {
+            // `/panel` : ouvre / ferme le panneau latéral.
+            if app.side_mode.is_some() {
+                app.side_mode = None;
+                app.active_fun_module = None;
+                app.fun_menu = false;
+                app.focus_panel = false;
+            } else {
+                app.side_mode = Some(crate::fun::Mode::Fun);
+                app.fun_menu = true;
+                app.fun_menu_sel = 0;
+                app.focus_panel = true;
             }
         }
         "/zer0build" => {
@@ -1706,16 +1804,26 @@ fn handle_command(app: &mut App, text: &str, ui_tx: &UnboundedSender<UiEvent>) {
         other => {
             // Vérifier si c'est un module fun dynamique
             let module_name = other.trim_start_matches('/');
-            if let Some(registry) = &app.fun_registry {
-                if registry.contains(module_name) {
-                    app.active_fun_module = Some(module_name.to_string());
-                    app.mode = crate::fun::Mode::Chat;
+            if let Some(registry) = &mut app.fun_registry {
+                // Recharger le module à chaque ouverture : état vierge garanti
+                // (vue, ville, données).
+                if let Err(e) = registry.reload_module(module_name) {
                     app.messages.push(ChatMessage::notice(format!(
-                        "🎮 Module '{}' activé. [Esc] pour quitter.",
-                        module_name
+                        "❌ Échec du rechargement du module '{module_name}': {e}"
                     )));
                     return;
                 }
+                app.active_fun_module = Some(module_name.to_string());
+                // Modules fun : toujours en side-mode (panneau à droite, chat
+                // visible) — plus d'overlay plein écran.
+                app.side_mode = Some(crate::fun::Mode::Fun);
+                app.mode = crate::fun::Mode::Chat;
+                app.focus_panel = false;
+                app.messages.push(ChatMessage::notice(format!(
+                    "🎮 Module '{}' activé. [Esc] pour quitter.",
+                    module_name
+                )));
+                return;
             }
             app.messages
                 .push(ChatMessage::notice(format!("Commande inconnue: {other}")));
@@ -2634,6 +2742,63 @@ fn handle_role(app: &mut App, args: &[&str], ui_tx: &UnboundedSender<UiEvent>) {
         )),
     }
 }
+fn cmd_resume(app: &mut App, args: &[&str]) {
+    if app.streaming {
+        app.messages.push(ChatMessage::notice(
+            "Attends la fin de la réponse pour changer de session.",
+        ));
+        return;
+    }
+    let prefix = args.join(" ");
+    let resolved: Result<String, Vec<String>> = if prefix.is_empty() {
+        crate::session::find_latest_id().ok_or_else(Vec::new)
+    } else {
+        crate::session::find_by_prefix(&prefix)
+    };
+    match resolved {
+        Ok(id) => match crate::session::load_and_replay(&id) {
+            Ok(r) => {
+                let msgs: Vec<ChatMessage> = r
+                    .state
+                    .messages
+                    .iter()
+                    .map(|(role, content)| match role.as_str() {
+                        "user" => ChatMessage::user(content.clone()),
+                        "assistant" => ChatMessage::assistant(content.clone(), vec![]),
+                        _ => ChatMessage::notice(content.clone()),
+                    })
+                    .collect();
+                let n = msgs.len();
+                app.messages = msgs;
+                app.display_mark = app.messages.len();
+                app.auto_scroll = true;
+                app.chat_cache.clear();
+                app.chat_cache_len = usize::MAX;
+                let reason = if r.truncated {
+                    "⚠ session non terminée proprement"
+                } else {
+                    "⛨ session reprise"
+                };
+                app.messages.push(ChatMessage::notice(format!(
+                    "{reason} — {id} · {n} message(s) · {} outil(s)",
+                    r.state.tool_status.len()
+                )));
+                app.resume_notice = Some((app.messages.len() - 1, std::time::Instant::now()));
+            }
+            Err(e) => app.messages.push(ChatMessage::notice(format!(
+                "session '{id}' illisible : {e}"
+            ))),
+        },
+        Err(cands) if cands.is_empty() => app
+            .messages
+            .push(ChatMessage::notice("aucune session persistée à reprendre")),
+        Err(cands) => app.messages.push(ChatMessage::notice(format!(
+            "préfixe ambigu : {}",
+            cands.join(", ")
+        ))),
+    }
+}
+
 fn cmd_compact(app: &mut App, ui_tx: &UnboundedSender<UiEvent>) {
     if app.streaming {
         app.messages.push(ChatMessage::notice(
@@ -4203,7 +4368,75 @@ fn load_chat_session(app: &mut App, path: &std::path::Path) {
         .push(ChatMessage::notice(format!("📝 session chargée : {name}")));
 }
 
+/// Gère une touche du menu `/fun` (list / reload / open) ouvert en side-mode.
+/// Retourne `true` si la touche a été consommée.
+fn fun_menu_key(app: &mut App, code: KeyCode) -> bool {
+    let count = app.fun_registry.as_ref().map(|r| r.len()).unwrap_or(0);
+    match code {
+        KeyCode::Esc | KeyCode::Char('q') => {
+            app.fun_menu = false;
+            app.side_mode = None;
+            app.focus_panel = false;
+            true
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            if count > 0 {
+                app.fun_menu_sel = app.fun_menu_sel.saturating_sub(1).min(count - 1);
+            }
+            true
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if count > 0 {
+                app.fun_menu_sel = (app.fun_menu_sel + 1).min(count - 1);
+            }
+            true
+        }
+        KeyCode::Char('r') => {
+            if let Some(registry) = &mut app.fun_registry {
+                match registry.load_all() {
+                    Ok(()) => {
+                        let n = registry.len();
+                        app.messages.push(ChatMessage::notice(format!(
+                            "✅ {} module(s) rechargé(s)",
+                            n
+                        )));
+                    }
+                    Err(e) => {
+                        app.messages.push(ChatMessage::notice(format!(
+                            "❌ Échec du rechargement: {}",
+                            e
+                        )));
+                    }
+                }
+            }
+            true
+        }
+        KeyCode::Enter => {
+            let name = app
+                .fun_registry
+                .as_ref()
+                .and_then(|r| r.list_meta().get(app.fun_menu_sel).map(|m| m.name.clone()));
+            if let Some(name) = name {
+                if let Some(registry) = app.fun_registry.as_mut() {
+                    if let Err(e) = registry.reload_module(&name) {
+                        app.messages.push(ChatMessage::notice(format!(
+                            "❌ Échec du rechargement du module '{}': {e}",
+                            name
+                        )));
+                        return true;
+                    }
+                }
+                app.active_fun_module = Some(name);
+                app.fun_menu = false;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 fn handle_input(ev: Event, app: &mut App, ui_tx: &UnboundedSender<UiEvent>) {
+    app.dirty = true;
     // ========== FILTRE RELEASE (Windows/ConPTY : chaque touche = Press + Release) ==========
     // Sans ce filtre, le sélecteur/palette traite le Release comme une 2e frappe
     // (le filtre Press du dispatch principal ne couvre pas ce chemin) → « 0 » devient « 00 ».
@@ -4315,6 +4548,11 @@ fn handle_input(ev: Event, app: &mut App, ui_tx: &UnboundedSender<UiEvent>) {
             })
             .unwrap_or(false)
         };
+        // Bouton STOP d'urgence : clic gauche → interrompt l'agent.
+        if matches!(me.kind, MouseEventKind::Down(MouseButton::Left)) && inside(app.btn_stop) {
+            request_stop(app);
+            return;
+        }
         match me.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 // Les boutons (pouces, 0chan, micro) passent avant la sélection
@@ -4343,6 +4581,10 @@ fn handle_input(ev: Event, app: &mut App, ui_tx: &UnboundedSender<UiEvent>) {
                 }
             }
             MouseEventKind::ScrollDown => {
+                if app.sidebar_max > 0 && inside(Some(app.panel_rect)) {
+                    app.sidebar_scroll = (app.sidebar_scroll + 3).min(app.sidebar_max);
+                    return;
+                }
                 if app.side_mode == Some(crate::fun::Mode::File) && inside(Some(app.file_rect)) {
                     if let Some(fe) = &mut app.file {
                         fe.move_down();
@@ -4364,6 +4606,10 @@ fn handle_input(ev: Event, app: &mut App, ui_tx: &UnboundedSender<UiEvent>) {
                 }
             }
             MouseEventKind::ScrollUp => {
+                if app.sidebar_max > 0 && inside(Some(app.panel_rect)) {
+                    app.sidebar_scroll = app.sidebar_scroll.saturating_sub(3);
+                    return;
+                }
                 if app.side_mode == Some(crate::fun::Mode::File) && inside(Some(app.file_rect)) {
                     if let Some(fe) = &mut app.file {
                         fe.move_up();
@@ -4402,9 +4648,83 @@ fn handle_input(ev: Event, app: &mut App, ui_tx: &UnboundedSender<UiEvent>) {
         }
         return;
     }
+    // Collage (bracketed paste) destiné au module fun actif : il doit le recevoir
+    // AVANT le chat, sinon on ne peut pas coller une URL dans un module.
+    if let Event::Paste(text) = &ev {
+        if let Some(module_name) = app.active_fun_module.clone() {
+            if let Some(registry) = &mut app.fun_registry {
+                let mut ctx = zer0fun_api::Context {
+                    term_width: app.chat_rect.width,
+                    term_height: app.chat_rect.height,
+                    ..Default::default()
+                };
+                let fun_event = zer0fun_api::Event::Paste(text.clone());
+                let consumed = registry.on_event(&module_name, &fun_event, &mut ctx);
+                if ctx.exit {
+                    app.active_fun_module = None;
+                    app.mode = crate::fun::Mode::Chat;
+                }
+                if consumed {
+                    return;
+                }
+            }
+        }
+    }
+
     if let Event::Key(k) = ev {
         if k.kind != KeyEventKind::Press {
             return;
+        }
+        // Modal de confirmation (brief §7.1 / §9) : seules y/n/d/Échap/Ctrl+C
+        // passent, le scroll est bloqué, le reste est ignoré.
+        if app.confirm_mode {
+            match k.code {
+                KeyCode::Char('y') => {
+                    crate::confirm::respond(crate::confirm::Decision::Confirm);
+                    app.confirm_mode = false;
+                }
+                KeyCode::Char('d') => {
+                    crate::confirm::respond(crate::confirm::Decision::DryRun);
+                    app.confirm_mode = false;
+                }
+                KeyCode::Char('n') | KeyCode::Esc => {
+                    crate::confirm::respond(crate::confirm::Decision::Cancel);
+                    app.confirm_mode = false;
+                }
+                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    // Ctrl+C annule la confirmation, ne quitte pas.
+                    crate::confirm::respond(crate::confirm::Decision::Cancel);
+                    app.confirm_mode = false;
+                }
+                _ => {}
+            }
+            return;
+        }
+        // Focus sidebar (Tab) : navigation clavier dans les panneaux.
+        if app.focus_sidebar {
+            let max_sel = app.zc.on as usize + app.radio.now.is_some() as usize;
+            match k.code {
+                KeyCode::Tab | KeyCode::Esc => {
+                    app.focus_sidebar = false;
+                    return;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    app.sidebar_sel = app.sidebar_sel.saturating_sub(1);
+                    return;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    app.sidebar_sel = (app.sidebar_sel + 1).min(max_sel);
+                    return;
+                }
+                KeyCode::Enter => {
+                    // Entrée sur le Provider (index 0) ouvre le menu déroulant.
+                    if app.sidebar_sel == 0 {
+                        cmd_pick_model(app, ui_tx, None);
+                    }
+                    return;
+                }
+                _ => {}
+            }
         }
         // Ctrl+C quitte TOUJOURS (même menu/panneau/pop-up ouverts).
         if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
@@ -4412,28 +4732,49 @@ fn handle_input(ev: Event, app: &mut App, ui_tx: &UnboundedSender<UiEvent>) {
             return;
         }
         // Fun modes take over input.
-        // Vérifier d'abord les modules dynamiques (même en mode Chat)
+        // Vérifier d'abord les modules dynamiques (même en mode Chat) :
+        // un module actif (plein écran ou side-mode) reçoit l'input.
         if let Some(module_name) = app.active_fun_module.clone() {
-            if let Some(registry) = &mut app.fun_registry {
-                // Convertir l'événement crossterm en événement zer0fun
-                let fun_event = convert_key_event(k);
-                let mut ctx = zer0fun_api::Context {
-                    term_width: app.chat_rect.width,
-                    term_height: app.chat_rect.height,
-                    ..Default::default()
-                };
+            if !app.fun_menu {
+                if let Some(registry) = &mut app.fun_registry {
+                    // Convertir l'événement crossterm en événement zer0fun
+                    let fun_event = convert_key_event(k);
+                    let mut ctx = zer0fun_api::Context {
+                        term_width: app.chat_rect.width,
+                        term_height: app.chat_rect.height,
+                        ..Default::default()
+                    };
 
-                let consumed = registry.on_event(&module_name, &fun_event, &mut ctx);
+                    let consumed = registry.on_event(&module_name, &fun_event, &mut ctx);
 
-                if ctx.exit {
-                    app.active_fun_module = None;
-                    app.mode = crate::fun::Mode::Chat;
-                }
+                    if ctx.exit {
+                        app.active_fun_module = None;
+                        app.mode = crate::fun::Mode::Chat;
+                        app.side_mode = None;
+                        app.focus_panel = false;
+                        // Décharger le module : son état (vue, ville, données)
+                        // est remis à zéro au prochain montage.
+                        if let Some(registry) = &mut app.fun_registry {
+                            let _ = registry.unload_module(&module_name);
+                        }
+                    }
 
-                if consumed {
-                    return;
+                    if consumed {
+                        return;
+                    }
+                    // En side-mode, le module est « au clavier » : pas de repli
+                    // dans le chat (c'est le module qui décide de la touche).
+                    if app.side_mode == Some(crate::fun::Mode::Fun) {
+                        return;
+                    }
                 }
             }
+        }
+
+        // Menu `/fun` ouvert dans le side-mode (mode Chat) : il gère l'input.
+        if app.side_mode == Some(crate::fun::Mode::Fun) && app.fun_menu && fun_menu_key(app, k.code)
+        {
+            return;
         }
 
         if app.mode != crate::fun::Mode::Chat {
@@ -4487,6 +4828,18 @@ fn handle_input(ev: Event, app: &mut App, ui_tx: &UnboundedSender<UiEvent>) {
                     _ => {}
                 },
                 crate::fun::Mode::Chat => {}
+                crate::fun::Mode::Fun => {
+                    // Menu `/fun` dans le panneau latéral.
+                    if app.fun_menu {
+                        if fun_menu_key(app, k.code) {
+                            return;
+                        }
+                    } else if matches!(k.code, KeyCode::Esc | KeyCode::Char('q')) {
+                        app.side_mode = None;
+                        app.active_fun_module = None;
+                        app.mode = crate::fun::Mode::Chat;
+                    }
+                }
             }
             return;
         }
@@ -4708,6 +5061,29 @@ fn handle_input(ev: Event, app: &mut App, ui_tx: &UnboundedSender<UiEvent>) {
                 if k.modifiers.contains(KeyModifiers::CONTROL)
                     && !k.modifiers.contains(KeyModifiers::SHIFT) =>
             {
+                // Un module fun actif reçoit le collage (il a son propre champ).
+                if let Some(module_name) = app.active_fun_module.clone() {
+                    if let Some(registry) = &mut app.fun_registry {
+                        if let Some(text) = crate::clipboard::paste() {
+                            if !text.trim().is_empty() {
+                                let mut ctx = zer0fun_api::Context {
+                                    term_width: app.chat_rect.width,
+                                    term_height: app.chat_rect.height,
+                                    ..Default::default()
+                                };
+                                let ev = zer0fun_api::Event::Paste(text);
+                                let consumed = registry.on_event(&module_name, &ev, &mut ctx);
+                                if ctx.exit {
+                                    app.active_fun_module = None;
+                                    app.mode = crate::fun::Mode::Chat;
+                                }
+                                if consumed {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
                 match crate::clipboard::paste() {
                     Some(text) if !text.trim().is_empty() => {
                         input_insert_str(app, &text);
@@ -4801,6 +5177,13 @@ fn handle_input(ev: Event, app: &mut App, ui_tx: &UnboundedSender<UiEvent>) {
             KeyCode::F(7) => nudge(app, ui_tx),
             KeyCode::Up => history_up(app),
             KeyCode::Down => history_down(app),
+            KeyCode::Tab => {
+                // Tab : bascule le focus input ↔ sidebar (si sidebar visible).
+                if app.side_mode.is_none() && app.active_fun_module.is_none() {
+                    app.focus_sidebar = !app.focus_sidebar;
+                    app.sidebar_sel = 0;
+                }
+            }
             KeyCode::PageUp => {
                 app.auto_scroll = false;
                 app.scroll = app.scroll.saturating_sub(10);
@@ -4842,6 +5225,9 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
             // Defensive cap; the client already bounds the stream.
             if app.streaming_text.len() < 1_200_000 {
                 app.streaming_text.push_str(&t);
+            }
+            if app.session_assistant_buf.len() < 1_200_000 {
+                app.session_assistant_buf.push_str(&t);
             }
         }
         UiEvent::Reasoning(t) => {
@@ -4914,17 +5300,76 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
             app.picker = Some(picker::Picker::new("Modèles", items, picker::Kind::Model));
         }
         UiEvent::Active(label) => app.active_endpoint = label,
-        UiEvent::ToolCall { name, args } => app.messages.push(ChatMessage::notice(format!(
-            "⚙ {name} · {}",
-            summarize_tool_call(&name, &args)
-        ))),
+        UiEvent::ToolCall { name, args } => {
+            persist_tool_proposed(app, &name, &args);
+            let idx = app.messages.len();
+            app.messages.push(ChatMessage::notice(cards::card_notice(
+                &name,
+                &args,
+                risk::ToolCallStatus::Running,
+            )));
+            // Carte colorée associée à ce message (rendu dans draw_chat).
+            let risk_level = risk::RiskLevel::classify(&name, &args);
+            let verb = match risk_level {
+                risk::RiskLevel::ReadOnly => "Lire",
+                risk::RiskLevel::Write => "Modifier",
+                risk::RiskLevel::Delete => "Supprimer",
+                risk::RiskLevel::Network => "Réseau",
+                risk::RiskLevel::Shell => "Shell",
+            };
+            let mut card = cards::ToolCard::new(
+                format!("m{idx}"),
+                verb,
+                summarize_tool_call(&name, &args),
+                risk_level,
+            );
+            card.status = risk::ToolCallStatus::Running;
+            app.card_by_msg.insert(idx, card);
+        }
+        UiEvent::ConfirmRequest { .. } => {
+            // Le pending est déjà stocké dans `confirm::PENDING` par le moteur.
+            // On bascule l'UI en mode confirmation : le modal est dessiné par
+            // `draw`, et les touches y/n/d/Échap sont routées dans `handle_input`.
+            app.confirm_mode = true;
+            app.focus_panel = false;
+        }
         UiEvent::ToolResult(r) => {
             let first = r.lines().next().unwrap_or("").to_string();
+            // Passe la dernière carte « ◐ en cours » à « ● terminé ».
+            if let Some(m) = app.messages.iter_mut().rev().find(|m| {
+                m.role == "notice"
+                    && m.content
+                        .as_deref()
+                        .map(|c| c.contains("◐ en cours"))
+                        .unwrap_or(false)
+            }) {
+                if let Some(c) = m.content.as_mut() {
+                    *c = c.replace("◐ en cours", "● terminé");
+                }
+            }
             app.messages
-                .push(ChatMessage::notice(format!("⚙ → {first}")));
+                .push(ChatMessage::notice(format!("● → {first}")));
+            persist_tool_finished(app, &first);
+            // Passe la carte colorée la plus récente à « terminé » et invalide le cache.
+            let running_key = app
+                .card_by_msg
+                .iter()
+                .filter(|(_, c)| matches!(c.status, risk::ToolCallStatus::Running))
+                .map(|(k, _)| *k)
+                .max();
+            if let Some(k) = running_key {
+                if let Some(c) = app.card_by_msg.get_mut(&k) {
+                    c.status = risk::ToolCallStatus::Done { ms: 0 };
+                }
+                app.chat_cache.clear();
+                app.chat_cache_len = usize::MAX;
+            }
         }
         UiEvent::TurnComplete(full) => {
             crate::sound::event(crate::sound::Event::Done);
+            // Persiste la réponse assistant (tampon de streaming) puis vide.
+            let assistant_text = std::mem::take(&mut app.session_assistant_buf);
+            persist_message(app, "assistant", &assistant_text);
             let base = app.conversation.len();
             app.messages.truncate(app.display_mark);
             for m in full.iter().skip(base) {
@@ -5010,6 +5455,7 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
 /// Cellules d'où part l'onde néon : juste au-dessus et juste au-dessous du
 /// bord gauche du panneau latéral. (Avant : la « poignée » d'un menu disparu ;
 /// `Rect::default()` faisait donc partir l'onde du coin haut-gauche.)
+#[allow(dead_code)]
 fn wave_sources(panel: Rect) -> [(u16, u16); 2] {
     if panel.width == 0 || panel.height == 0 {
         return [(0, 0), (0, 0)];
@@ -5018,6 +5464,120 @@ fn wave_sources(panel: Rect) -> [(u16, u16); 2] {
         (panel.x, panel.y.saturating_sub(1)),
         (panel.x, panel.y + panel.height),
     ]
+}
+
+/// Construit les infos du panneau contexte depuis l'état de l'app.
+/// Persiste un tool call proposé + démarré (brief PERSISTANCE.md §10.2).
+fn persist_tool_proposed(app: &mut App, name: &str, args: &str) {
+    let id = {
+        let meta = app.session_meta.as_mut();
+        match meta {
+            Some(m) => {
+                let id = format!("tc{}", m.tool_call_count);
+                m.tool_call_count += 1;
+                id
+            }
+            None => return,
+        }
+    };
+    app.session_last_tool_id = id.clone();
+    let risk = risk::RiskLevel::classify(name, args);
+    let ts = crate::session::now_rfc3339();
+    if let Some(w) = app.session_writer.as_mut() {
+        let _ = w.append(&crate::session::SessionEvent::ToolCallProposed {
+            ts: ts.clone(),
+            id: id.clone(),
+            verb: name.to_string(),
+            target: cards::card_notice(name, args, risk::ToolCallStatus::Pending),
+            risk: format!("{risk:?}"),
+            args_preview: vec![args.to_string()],
+            scope: None,
+            cwd: None,
+        });
+        let _ = w.append(&crate::session::SessionEvent::ToolCallStarted { ts, id });
+    }
+    if let Some(m) = app.session_meta.as_mut() {
+        m.updated_at = crate::session::now_rfc3339();
+    }
+    if let Some(meta) = app.session_meta.clone() {
+        crate::session::save_meta(&meta);
+    }
+}
+
+/// Persiste la fin d'un tool call.
+fn persist_tool_finished(app: &mut App, first_line: &str) {
+    if app.session_last_tool_id.is_empty() {
+        return;
+    }
+    let ts = crate::session::now_rfc3339();
+    if let Some(w) = app.session_writer.as_mut() {
+        let _ = w.append(&crate::session::SessionEvent::ToolCallFinished {
+            ts,
+            id: app.session_last_tool_id.clone(),
+            outcome: crate::session::ToolOutcome::Done,
+            duration_ms: 0,
+            stdout_tail: Some(crate::session::redact(first_line)),
+            stderr_tail: None,
+        });
+    }
+    app.session_last_tool_id.clear();
+    if let Some(m) = app.session_meta.as_mut() {
+        m.updated_at = crate::session::now_rfc3339();
+    }
+    if let Some(meta) = app.session_meta.clone() {
+        crate::session::save_meta(&meta);
+    }
+}
+
+/// Persiste un message (user/assistant) et met à jour le compteur.
+fn persist_message(app: &mut App, role: &str, content: &str) {
+    if content.trim().is_empty() {
+        return;
+    }
+    let ts = crate::session::now_rfc3339();
+    if let Some(w) = app.session_writer.as_mut() {
+        let _ = w.append(&crate::session::SessionEvent::Message {
+            ts,
+            role: role.to_string(),
+            content: crate::session::redact(content),
+        });
+    }
+    if let Some(m) = app.session_meta.as_mut() {
+        m.message_count += 1;
+        m.updated_at = crate::session::now_rfc3339();
+    }
+    if let Some(meta) = app.session_meta.clone() {
+        crate::session::save_meta(&meta);
+    }
+}
+
+fn build_context_info(app: &App) -> context_panel::ContextInfo {
+    use context_panel::{ContextInfo, Policy};
+    let workspace = std::env::current_dir()
+        .ok()
+        .and_then(|p| p.to_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| "~".into());
+    ContextInfo {
+        session_id: String::new(),
+        workspace,
+        branch: String::new(),
+        model: app.active_endpoint.clone(),
+        safe_mode: !app.code_exec,
+        read: Policy::Allow,
+        write: if app.code_exec {
+            Policy::Ask
+        } else {
+            Policy::Deny
+        },
+        shell: if app.code_exec {
+            Policy::Ask
+        } else {
+            Policy::Deny
+        },
+        network: Policy::Deny,
+        touched_files: Vec::new(),
+        snapshot_available: true,
+    }
 }
 
 fn draw(f: &mut Frame, app: &mut App) {
@@ -5047,52 +5607,81 @@ fn draw(f: &mut Frame, app: &mut App) {
         return;
     }
 
-    // Full-screen modes.
-    match app.mode {
-        crate::fun::Mode::Pong => {
-            app.pong.draw(f, area);
-            return;
-        }
-        crate::fun::Mode::Radio
-        | crate::fun::Mode::BinTime
-        | crate::fun::Mode::Top
-        | crate::fun::Mode::File
-        | crate::fun::Mode::Cg
-        | crate::fun::Mode::Term => {
-            let mode = app.mode;
-            draw_panel(f, area, app, mode);
-            return;
-        }
-        crate::fun::Mode::Chat => {}
-    }
-
-    // Module fun dynamique actif : plein écran.
-    if let Some(module_name) = &app.active_fun_module {
-        if let Some(registry) = &app.fun_registry {
-            draw_fun_module(f, area, registry, module_name);
-            return;
-        }
-    }
-
-    // Un mod ouvert occupe une large part de droite ; pas de menu permanent
-    // (la palette `/` et F2 suffisent). Le chat garde le reste.
-    if let Some(sm) = app.side_mode {
-        if area.width >= 100 {
-            let cols = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
-                .split(area);
-            draw_agent(f, cols[0], app);
-            draw_panel(f, cols[1], app, sm);
-            app.panel_rect = cols[1];
+    // Layout global unifié : chat à gauche (tout l'espace restant) + sidebar
+    // à droite (largeur fixe). La sidebar = Contexte (haut) + module/cards (bas).
+    // Aucun module ne reçoit jamais la Rect plein écran.
+    if area.width >= 50 {
+        // Largeur sidebar dynamique : 38 col si large, 30 si < 90, 25 si < 70.
+        // On garde toujours au moins ~20 col pour le chat.
+        let sidebar_w = if area.width < 70 {
+            25u16
+        } else if area.width < 90 {
+            30u16
         } else {
-            draw_panel(f, area, app, sm);
-            app.panel_rect = area;
+            38u16
+        };
+        let sidebar_w = sidebar_w.min(area.width.saturating_sub(20).max(20));
+        let main = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(20), Constraint::Length(sidebar_w)])
+            .split(area);
+        let side = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(15), Constraint::Min(0)])
+            .split(main[1]);
+
+        // 1) Chat toujours à gauche.
+        draw_agent(f, main[0], app);
+
+        // 2) Contexte toujours en haut de la sidebar.
+        let ctx = build_context_info(app);
+        context_panel::draw(f, side[0], &ctx);
+
+        // 3) Bas de sidebar : module actif (via app.side_mode), sinon Pong
+        // (app.mode), sinon cards provider/zer0chan/radio.
+        use crate::fun::Mode;
+        match app.side_mode {
+            Some(
+                m @ (Mode::Radio
+                | Mode::BinTime
+                | Mode::Top
+                | Mode::File
+                | Mode::Cg
+                | Mode::Term
+                | Mode::Fun),
+            ) => draw_panel(f, side[1], app, m),
+            _ => {
+                if app.mode == Mode::Pong {
+                    app.pong.draw(f, side[1]);
+                } else {
+                    let provider = if app.active_endpoint.is_empty() {
+                        format!("{} · {}", app.provider_name, app.model)
+                    } else {
+                        app.active_endpoint.clone()
+                    };
+                    let side_info = sidebar::SidebarInfo {
+                        provider,
+                        provider_usage: format!(
+                            "{} tok · ~$0.00 cette session",
+                            estimate_tokens(app)
+                        ),
+                        zc_on: app.zc.on,
+                        zc_state: app.zc.state.label().to_string(),
+                        radio: app.radio.now.clone(),
+                    };
+                    let focus = if app.focus_sidebar {
+                        Some(app.sidebar_sel)
+                    } else {
+                        None
+                    };
+                    app.sidebar_max =
+                        sidebar::draw_bottom(f, side[1], &side_info, app.sidebar_scroll, focus);
+                }
+            }
         }
-        // Onde néon autour de la page quand un mod est actif : elle part du bord
-        // du panneau (là où l'œil se pose), en haut et en bas.
-        neon::draw_wave(f, area, wave_sources(app.panel_rect), app.anim_phase);
+        app.panel_rect = main[1];
     } else {
+        // Terminal étroit : repli (chat + module plein écran).
         draw_agent(f, area, app);
         app.panel_rect = Rect::default();
     }
@@ -5109,6 +5698,103 @@ fn draw(f: &mut Frame, app: &mut App) {
     if let Some(p) = &app.picker {
         picker::draw(f, area, p);
     }
+
+    // Modal de confirmation d'action destructive, par-dessus tout (brief §9).
+    if app.confirm_mode {
+        draw_confirm_modal(f, area, app);
+    }
+}
+
+/// Dessine le modal de confirmation (brief §9).
+fn draw_confirm_modal(f: &mut Frame, area: Rect, _app: &App) {
+    use ratatui::text::{Line, Span};
+    use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+
+    let Some(p) = crate::confirm::view() else {
+        return;
+    };
+    let accent = p.risk.accent();
+
+    // Taille du modal : 70 % de la zone, centré.
+    let w = area.width.saturating_sub(area.width / 4).max(40);
+    let h = 14u16.min(area.height.saturating_sub(4).max(8));
+    let x = area.x + (area.width.saturating_sub(w)) / 2;
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    let rect = Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    };
+    f.render_widget(ratatui::widgets::Clear, rect);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_set(ratatui::symbols::border::ROUNDED)
+        .border_style(Style::default().fg(accent))
+        .style(Style::default().bg(risk::palette::PANEL));
+    f.render_widget(block, rect);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        format!(
+            " ⛨ Confirmation requise — action destructive [{}] ",
+            p.risk.label()
+        ),
+        Style::default().fg(accent).add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled("Commande : ", Style::default().fg(risk::palette::MUTED)),
+        Span::styled(
+            format!("{} {}", p.tool, p.args),
+            Style::default().fg(risk::palette::TEXT),
+        ),
+    ]));
+    if let Some(scope) = &p.scope {
+        lines.push(Line::from(Span::styled(
+            format!("Portée : {scope}"),
+            Style::default().fg(risk::palette::MUTED),
+        )));
+    }
+    if let Some(cwd) = &p.cwd {
+        lines.push(Line::from(Span::styled(
+            format!("cwd : {cwd}"),
+            Style::default().fg(risk::palette::MUTED),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Action irréversible. Rien ne s'exécute sans votre accord.",
+        Style::default().fg(risk::palette::RED),
+    )));
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(
+            " Dry-run (d) ",
+            Style::default()
+                .fg(Color::Rgb(255, 255, 255))
+                .bg(Color::Rgb(31, 111, 235)),
+        ),
+        Span::raw("  "),
+        Span::styled(" Annuler (n) ", Style::default().fg(risk::palette::TEXT)),
+        Span::raw("  "),
+        Span::styled(
+            " Confirmer (y) ",
+            Style::default()
+                .fg(Color::Rgb(255, 255, 255))
+                .bg(Color::Rgb(35, 134, 54)),
+        ),
+        Span::raw("  Échap = annuler"),
+    ]));
+
+    let inner = Rect {
+        x: rect.x + 2,
+        y: rect.y + 1,
+        width: rect.width.saturating_sub(4),
+        height: rect.height.saturating_sub(2),
+    };
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 /// Dessine l'overlay `/zer0build`.
@@ -5247,14 +5933,13 @@ fn draw_zer0build_overlay(f: &mut Frame, area: Rect, app: &App) {
     )));
     lines.push(Line::from(""));
     lines.push(Line::from(
-        "  /fun list              Liste les modules chargés",
+        "  /fun list              Liste les modules chargés (panneau latéral)",
     ));
     lines.push(Line::from(
         "  /fun reload [nom]      Recharge un module ou tous",
     ));
-    lines.push(Line::from("  /fun unload <nom>      Décharge un module"));
     lines.push(Line::from(
-        "  /fun dir               Affiche le répertoire des modules",
+        "  /fun open              Sélectionne un module à ouvrir (panneau)",
     ));
     lines.push(Line::from(
         "  /<nom>                 Active un module (ex: /pomodoro)",
@@ -5277,16 +5962,81 @@ fn draw_zer0build_overlay(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(paragraph, inner);
 }
 
+/// Dessine le menu `/fun` dans le panneau latéral (list / open / reload).
+fn draw_fun_menu(f: &mut Frame, area: Rect, app: &App) {
+    use ratatui::text::{Line, Span};
+    use ratatui::widgets::{Block, Borders, Paragraph};
+
+    f.render_widget(ratatui::widgets::Clear, area);
+
+    let block = Block::default()
+        .title(" fun — modules ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme::accent()));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        "Modules fun dynamiques",
+        Style::default()
+            .fg(theme::accent())
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(""));
+
+    let metas = app
+        .fun_registry
+        .as_ref()
+        .map(|r| r.list_meta())
+        .unwrap_or_default();
+
+    if metas.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (aucun module installé)",
+            Style::default().fg(ratatui::style::Color::Gray),
+        )));
+    } else {
+        for (i, meta) in metas.iter().enumerate() {
+            let selected = i == app.fun_menu_sel;
+            let marker = if selected { "▶ " } else { "  " };
+            let style = if selected {
+                Style::default()
+                    .fg(theme::selection_fg())
+                    .bg(theme::selection_bg())
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme::text())
+            };
+            lines.push(Line::from(Span::styled(
+                format!("{marker}{} v{}", meta.name, meta.version),
+                style,
+            )));
+        }
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "↑↓ sélectionner · Entrée ouvrir",
+        Style::default().fg(ratatui::style::Color::Gray),
+    )));
+    lines.push(Line::from(Span::styled(
+        "r recharger · Esc fermer",
+        Style::default().fg(ratatui::style::Color::Gray),
+    )));
+
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
 /// Dessine un module fun dynamique.
 fn draw_fun_module(f: &mut Frame, area: Rect, registry: &crate::fun::FunRegistry, name: &str) {
-    // Effacer la zone d'abord
     f.render_widget(ratatui::widgets::Clear, area);
 
     // Créer un buffer zer0fun
     let mut buf = zer0fun_api::Buffer::new(area.width, area.height);
 
     // Convertir la zone ratatui en Rect zer0fun
-    let fun_area = zer0fun_api::Rect::new(area.x, area.y, area.width, area.height);
+    let fun_area = zer0fun_api::Rect::new(0, 0, area.width, area.height);
 
     // Dessiner le module
     registry.draw(name, &fun_area, &mut buf);
@@ -5406,6 +6156,15 @@ fn draw_panel(f: &mut Frame, area: Rect, app: &mut App, mode: crate::fun::Mode) 
                 c.draw(f, area);
             }
         }
+        crate::fun::Mode::Fun => {
+            if app.fun_menu {
+                draw_fun_menu(f, area, app);
+            } else if let Some(module_name) = &app.active_fun_module {
+                if let Some(registry) = &app.fun_registry {
+                    draw_fun_module(f, area, registry, module_name);
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -5506,68 +6265,98 @@ fn draw_agent(f: &mut Frame, area: Rect, app: &mut App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),       // status
-            Constraint::Length(6),       // banner
-            Constraint::Length(1),       // location
-            Constraint::Min(3),          // chat
+            Constraint::Length(2),       // header (ligne + bordure arc-en-ciel)
+            Constraint::Length(1),       // sous-titre (workspace/branche + compteurs)
+            Constraint::Min(3),          // chat / transcript
             Constraint::Length(input_h), // input (règles haut/bas)
             Constraint::Length(1),       // footer
         ])
         .split(area);
 
-    draw_status(f, chunks[0], app);
+    // Header épuré + sous-titre (maquette).
+    let info = build_header_info(app);
+    app.btn_stop = header::draw(f, chunks[0], &info);
+    header::draw_sub(f, chunks[1], &info);
 
-    // Banner + petit bloc Zero-chan à droite.
-    let (banner_area, zc_placement) = crate::zerochan::block_layout(chunks[1], app.zc.on);
-    let banner = if app.streaming {
-        banner::lines_animated(app.anim_phase)
-    } else {
-        banner::lines()
-    };
-    f.render_widget(
-        Paragraph::new(banner).alignment(Alignment::Left),
-        banner_area,
-    );
-    // Large → bloc encadré ; étroit (mod ouvert) → état sur la ligne de la
-    // tagline ; très étroit → rien.
-    match zc_placement {
-        crate::zerochan::Placement::Boxed(r) => app.zc.draw(f, r),
-        crate::zerochan::Placement::Inline(r) => crate::zerochan::draw_inline(f, r, &app.zc),
-        crate::zerochan::Placement::None => {}
-    }
-
-    draw_location(f, chunks[2]);
     // Thème `paper` : le chat vit dans un champ de plan (cadre gradué + trame),
     // donc inséré d'une cellule. Les autres thèmes n'y touchent pas.
     if blueprint::active() {
-        blueprint::draw(f, chunks[3], " № 0042 · PLAN DE COUPE ");
-        let inner = blueprint::inner(chunks[3]);
+        blueprint::draw(f, chunks[2], " № 0042 · PLAN DE COUPE ");
+        let inner = blueprint::inner(chunks[2]);
         draw_chat(f, inner, app);
     } else {
-        draw_chat(f, chunks[3], app);
+        draw_chat(f, chunks[2], app);
     }
 
     // Barre de saisie + boutons 0chan / micro à droite (visibles dès 60 colonnes).
-    if chunks[4].width >= 60 {
+    if chunks[3].width >= 60 {
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Min(30), Constraint::Length(13)])
-            .split(chunks[4]);
+            .split(chunks[3]);
         draw_input(f, cols[0], app);
         let (r1, r2) = crate::zerochan::draw_buttons(f, cols[1], &app.zc);
         app.btn_0chan = r1;
         app.btn_mic = r2;
     } else {
-        draw_input(f, chunks[4], app);
+        draw_input(f, chunks[3], app);
         app.btn_0chan = None;
         app.btn_mic = None;
     }
-    draw_footer(f, chunks[5], app);
+    draw_footer(f, chunks[4], app);
 }
 
+/// Construit les infos du header depuis l'état de l'app.
+fn build_header_info(app: &App) -> header::HeaderInfo {
+    let session_id = app
+        .session_meta
+        .as_ref()
+        .map(|m| m.id.clone())
+        .unwrap_or_default();
+    let tool_calls = app
+        .session_meta
+        .as_ref()
+        .map(|m| m.tool_call_count)
+        .unwrap_or(0);
+    let workspace = std::env::current_dir()
+        .ok()
+        .and_then(|p| p.to_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| "~".into());
+    let module = app.active_fun_module.clone().or_else(|| {
+        if app.mode == crate::fun::Mode::Radio || app.side_mode == Some(crate::fun::Mode::Radio) {
+            Some("radio".to_string())
+        } else {
+            None
+        }
+    });
+    let mic_on = matches!(app.zc.state, crate::zerochan::State::Listening);
+    header::HeaderInfo {
+        session_id,
+        safe_mode: !app.code_exec,
+        zc_on: app.zc.on,
+        mic_on,
+        radio_on: app.mode == crate::fun::Mode::Radio
+            || app.side_mode == Some(crate::fun::Mode::Radio),
+        module,
+        tool_calls,
+        approved: tool_calls,
+        errors: 0,
+        workspace,
+        branch: String::new(),
+        rainbow: rainbow::color(app.anim_phase as u32, app.streaming),
+    }
+}
+
+#[allow(dead_code)]
 fn draw_status(f: &mut Frame, area: Rect, app: &App) {
     let tokens = estimate_tokens(app);
+    // Bordure de header animée (brief §13) : arc-en-ciel si l'agent travaille
+    // (streaming), neutre au repos. `anim_phase` avance au ticker.
+    let working = app.streaming;
+    let bar_color = rainbow::color(app.anim_phase as u32, working);
     let line = Line::from(vec![
+        Span::styled("███", Style::default().fg(bar_color)),
+        Span::raw(" "),
         Span::styled(
             format!("ctx {} · {tokens} tok", ctx_label(app)),
             Style::default().fg(theme::dim()),
@@ -5631,6 +6420,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Paragraph::new(line), area);
 }
 
+#[allow(dead_code)]
 fn draw_location(f: &mut Frame, area: Rect) {
     let local = std::env::current_dir()
         .map(|p| p.display().to_string())
@@ -5672,12 +6462,21 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) {
             messages,
             chat_cache,
             block_ranges,
+            card_by_msg,
             ..
         } = app;
         for (mi, m) in messages.iter().enumerate() {
             let text = m.content.clone().unwrap_or_default();
             let key = (mi, width, fingerprint(m));
             let start = lines.len();
+
+            // Carte colorée de tool call : on rend le corps wrappé coloré
+            // (barre d'accent à gauche) au lieu de la notice texte.
+            if let Some(card) = card_by_msg.get(&mi) {
+                lines.extend(cards::render_card_lines(card, width));
+                block_ranges.push((start as u16, (lines.len() as u16).saturating_sub(1), mi));
+                continue;
+            }
 
             // Sorties d'outils : repliées par défaut, dépliées bloc par bloc.
             if m.role == "tool" {
@@ -5795,7 +6594,7 @@ fn toggle_last_tool_block(app: &mut App) {
 
 /// Résumé compact (une ligne) d'un appel d'outil : on n'affiche **jamais** tout
 /// le contenu envoyé (ex. un fichier Python entier dans `text_editor`).
-fn summarize_tool_call(name: &str, args: &str) -> String {
+pub(crate) fn summarize_tool_call(name: &str, args: &str) -> String {
     let v: serde_json::Value = serde_json::from_str(args).unwrap_or(serde_json::Value::Null);
     let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
     let one = |s: &str| -> String {
@@ -5839,6 +6638,11 @@ fn summarize_tool_call(name: &str, args: &str) -> String {
 }
 
 fn push_message(lines: &mut Vec<Line>, role: &str, text: &str, w: usize) {
+    // Fond coloré par nature (maquette) : user=bleu, tool succès=vert,
+    // tool erreur=rouge, assistant=neutre.
+    const USER_BG: Color = Color::Rgb(30, 50, 80);
+    const OK_BG: Color = Color::Rgb(20, 40, 25);
+    const ERR_BG: Color = Color::Rgb(50, 20, 20);
     match role {
         "user" => push_block(
             lines,
@@ -5846,14 +6650,33 @@ fn push_message(lines: &mut Vec<Line>, role: &str, text: &str, w: usize) {
             theme::accent(),
             text,
             w,
-            Some(theme::panel()),
+            Some(USER_BG),
             false,
         ),
         "assistant" => push_block(lines, " 🖳 ", theme::accent(), text, w, None, false),
-        "tool" => push_block(lines, " ⚙ ", theme::tool(), text, w, None, true),
+        "tool" => {
+            let bg = if tool_is_error(text) { ERR_BG } else { OK_BG };
+            push_block(lines, " ⚙ ", theme::tool(), text, w, Some(bg), true);
+        }
         "system" => push_block(lines, " ⚙ ", theme::dim(), text, w, None, true),
         _ => push_block(lines, " · ", theme::dim(), text, w, None, true),
     }
+}
+
+/// Heuristique : la sortie d'un outil est-elle en échec ?
+fn tool_is_error(text: &str) -> bool {
+    let t = text.to_lowercase();
+    t.contains("error")
+        || t.contains("stderr")
+        || t.contains("failed")
+        || t.contains("not found")
+        || t.contains("introuvable")
+        || t.contains("échec")
+        || t.contains("exit code: 1")
+        || t.contains("exit code: 2")
+        || t.contains("exit status: 1")
+        || text.starts_with('✗')
+        || text.starts_with('⚠')
 }
 
 /// Rend un message : marqueur coloré + texte, avec fond optionnel (bloc) et
@@ -6112,10 +6935,21 @@ fn draw_input(f: &mut Frame, area: Rect, app: &App) {
     let mut lines: Vec<Line> = Vec::new();
     for (i, seg) in text_lines.iter().enumerate().skip(start).take(max_lines) {
         if start == 0 && i == 0 {
-            lines.push(Line::from(vec![
-                Span::styled(prompt, base),
-                Span::styled(seg.clone(), Style::default().fg(theme::text())),
-            ]));
+            if shown.is_empty() && !app.secret_mode {
+                // Barre de chat : placeholder pâle quand l'input est vide.
+                lines.push(Line::from(vec![
+                    Span::styled(prompt, base),
+                    Span::styled(
+                        "Décris une action, ou tape / pour les commandes",
+                        Style::default().fg(theme::dim()),
+                    ),
+                ]));
+            } else {
+                lines.push(Line::from(vec![
+                    Span::styled(prompt, base),
+                    Span::styled(seg.clone(), Style::default().fg(theme::text())),
+                ]));
+            }
         } else {
             lines.push(Line::from(Span::styled(
                 format!("{}{}", " ".repeat(pad), seg),
@@ -6188,6 +7022,7 @@ fn input_delete(app: &mut App) {
     app.input.replace_range(b0..b1, "");
 }
 
+#[allow(dead_code)]
 fn ctx_label(app: &App) -> String {
     let t = estimate_tokens(app);
     // Division entière = « 0 % » sous 10 000 tokens sur une fenêtre de 1 M.
@@ -6515,8 +7350,67 @@ fn history_down(app: &mut App) {
 }
 
 fn draw_footer(f: &mut Frame, area: Rect, app: &mut App) {
-    // `chip_fg` : le texte des pastilles suit le thème (noir sur pastille
-    // claire, papier sur pastille encre).
+    // Barre de commandes (bas) : raccourcis clavier + boutons de vote à droite.
+    // Fond sombre, touche en surbrillance (effet touche de clavier).
+    let bg_dark = theme::background();
+    let key = Style::default().fg(theme::accent()).bg(bg_dark);
+    let txt = Style::default().fg(theme::dim()).bg(bg_dark);
+
+    // F3 Read/Write : vert si écriture active, gris sinon.
+    let f3 = if app.read_write {
+        Style::default()
+            .fg(theme::success())
+            .bg(bg_dark)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme::dim()).bg(bg_dark)
+    };
+    // F4 Code-exec : gris si désarmé ; vert si actif+sûr ; clignote rouge si
+    // actif mais confirmation en attente (non sécurisée).
+    let f4 = if !app.code_exec {
+        Style::default().fg(theme::dim()).bg(bg_dark)
+    } else if app.confirm_mode {
+        let on = (app.anim_phase / 30).is_multiple_of(2);
+        Style::default()
+            .fg(if on { theme::danger() } else { theme::dim() })
+            .bg(bg_dark)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(theme::success())
+            .bg(bg_dark)
+            .add_modifier(Modifier::BOLD)
+    };
+
+    let spans: Vec<Span> = vec![
+        Span::styled(" F6 ", key),
+        Span::styled(" chats ", txt),
+        Span::styled(" F7 ", key),
+        Span::styled(" poke ", txt),
+        Span::styled(" ÉCHAP ", key),
+        Span::styled(" stop ", txt),
+        Span::styled(" ^C ", key),
+        Span::styled(" quit ", txt),
+        Span::styled(" F3 ", f3),
+        Span::styled(" read/write ", txt),
+        Span::styled(" F4 ", f4),
+        Span::styled(" code-exec ", txt),
+        Span::styled(" F5 ", key),
+        Span::styled(" aide ", txt),
+    ];
+
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(0), Constraint::Length(crate::vote::WIDTH)])
+        .split(area);
+    f.render_widget(Paragraph::new(Line::from(spans)), cols[0]);
+    let (up, down) = crate::vote::draw(f, cols[1], app.vote_stars, app.vote_starred);
+    app.btn_vote_up = up;
+    app.btn_vote_down = down;
+}
+
+#[allow(dead_code)]
+fn draw_footer_legacy(f: &mut Frame, area: Rect, app: &mut App) {
     let key = Style::default().fg(theme::chip_fg()).bg(theme::highlight());
     let txt = Style::default().fg(theme::dim());
     // État visible : `code_exec` lance de vraies commandes, l'écran doit dire
@@ -6582,6 +7476,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &mut App) {
     app.btn_vote_down = down;
 }
 
+#[allow(dead_code)]
 fn estimate_tokens(app: &App) -> usize {
     let chars: usize = app
         .messages
@@ -6766,6 +7661,7 @@ mod tests {
             vote_stars: None,
             vote_starred: None,
             btn_vote_up: None,
+            btn_stop: None,
             btn_vote_down: None,
             sel_anchor: None,
             sel_head: None,
@@ -6779,7 +7675,22 @@ mod tests {
             whale: None,
             fun_registry: None,
             active_fun_module: None,
+            fun_menu: false,
+            fun_menu_sel: 0,
             zer0build_overlay: false,
+            confirm_mode: false,
+            session_writer: None,
+            session_meta: None,
+            session_assistant_buf: String::new(),
+            session_last_tool_id: String::new(),
+            session_lock: None,
+            resume_notice: None,
+            dirty: true,
+            card_by_msg: std::collections::HashMap::new(),
+            sidebar_scroll: 0,
+            sidebar_max: 0,
+            focus_sidebar: false,
+            sidebar_sel: 0,
         }
     }
 
@@ -7035,6 +7946,54 @@ mod tests {
             text.contains('▀') || text.contains('▄') || text.contains('█'),
             "baleine absente du rendu"
         );
+    }
+
+    /// Régression : un menu `/fun` ouvert (side-mode, aucun module actif) doit
+    /// s'afficher. Avant le fix, le bloc side-mode ignorait `Mode::Fun` quand
+    /// aucun module n'était actif → l'écran se vidait au lieu d'afficher le menu.
+    #[test]
+    fn fun_menu_draws_in_side_mode_when_no_module_is_active() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = test_app();
+        app.side_mode = Some(crate::fun::Mode::Fun);
+        app.fun_menu = true;
+        app.focus_panel = true;
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let mut text = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                text.push_str(buf[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+        assert!(
+            text.contains("Modules fun dynamiques"),
+            "menu /fun absent du rendu: {text}"
+        );
+    }
+
+    #[test]
+    fn pageup_disables_auto_scroll() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = test_app();
+        app.max_scroll = 100;
+        app.scroll = 50;
+        app.auto_scroll = true;
+        app.chat_rect = Rect::new(0, 0, 80, 20);
+        let ev = Event::Key(KeyEvent {
+            code: KeyCode::PageUp,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        });
+        handle_input(ev, &mut app, &tx);
+        assert!(!app.auto_scroll, "PageUp désactive l'auto-scroll");
+        assert!(app.scroll < 50, "PageUp remonte de 10 lignes");
     }
 
     #[test]

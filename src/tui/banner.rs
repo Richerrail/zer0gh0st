@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 

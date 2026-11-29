@@ -17,6 +17,9 @@ ZER0|GH0ST - agent IA en terminal (CLI/TUI)
 | `--think <THINK>` | Enable the model's reasoning/thinking mode (much slower on weak CPUs) |
 | `--allow-exec <ALLOW_EXEC>` | Start with the shell tool (`code_exec`, F4) enabled |
 | `--resume <RESUME>` | Reprendre la conversation active au démarrage (sinon : nouvelle conversation) |
+| `--continue <CONTINUE_SESSION>` | Reprendre la session persistée la plus récente (brief PERSISTANCE.md) |
+| `--resume-id <PREFIX>` | Reprendre la session persistée dont l'id commence par ce préfixe |
+| `--list-sessions <LIST_SESSIONS>` | Lister les sessions persistées récentes (texte, utilisable en pipe) |
 | `--once <ONCE>` | Run a single prompt headlessly, print the answer, then exit |
 | `--img <IMG>` | Headless: attach an image (PNG/JPEG/WebP/GIF) to the prompt (vision) |
 

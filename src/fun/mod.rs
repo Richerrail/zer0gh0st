@@ -26,6 +26,7 @@ pub enum Mode {
     File,
     Term,
     Cg,
+    Fun,
 }
 
 /// Dump a single Pong frame to stdout (diagnostic).
@@ -73,6 +74,7 @@ pub fn run_standalone(mode: Mode) -> anyhow::Result<()> {
                     Mode::Term => term.draw(f, area),
                     Mode::Cg => cg.draw(f, area),
                     Mode::Chat => {}
+                    Mode::Fun => {}
                 }
             })?;
 
@@ -132,6 +134,7 @@ pub fn run_standalone(mode: Mode) -> anyhow::Result<()> {
                                 _ => {}
                             },
                             Mode::Chat => break,
+                            Mode::Fun => break,
                         }
                     }
                 }
@@ -157,6 +160,7 @@ pub fn run_standalone(mode: Mode) -> anyhow::Result<()> {
                     Mode::Term => {}
                     Mode::Cg => {}
                     Mode::Chat => {}
+                    Mode::Fun => {}
                 }
                 next += tick;
             }

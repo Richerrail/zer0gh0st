@@ -13,6 +13,13 @@ pub enum UiEvent {
     Reasoning(String),
     /// The model is requesting a tool call.
     ToolCall { name: String, args: String },
+    /// L'agent demande confirmation pour une action destructive (brief §9).
+    /// La TUI affiche un modal ; la réponse passe par `confirm::respond`.
+    ConfirmRequest {
+        tool: String,
+        args: String,
+        risk: crate::tui::risk::RiskLevel,
+    },
     /// A tool finished and produced this output.
     ToolResult(String),
     /// The whole turn finished; carries the FULL conversation.

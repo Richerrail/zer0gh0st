@@ -226,29 +226,49 @@ impl Radio {
     }
 
     pub fn draw(&self, f: &mut Frame, area: Rect) {
-        // Même raison que `bintime` : le spectre est vert/cyan sur noir.
+        // Fond noir pour le contraste
         f.render_widget(
             Block::default().style(Style::default().bg(Color::Rgb(6, 10, 16))),
             area,
         );
+
+        // Le titre s'adapte à la largeur
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(crate::theme::border()))
-            .title(
-                " ZER0 RADIO — ↑↓ choisir · Entrée jouer · n/p suiv./préc. · s stop · q quitter ",
-            );
+            .title(if area.width < 50 {
+                " ♪ /radio "
+            } else {
+                " ZER0 RADIO — ↑↓ choisir · Entrée jouer · n/p suiv./préc. · s stop · q quitter "
+            });
 
         let inner = block.inner(area);
         f.render_widget(block, area);
+
         if inner.height < 4 {
             return;
         }
 
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(4), Constraint::Length(8)])
-            .split(inner);
+        let list_w = inner.width.saturating_sub(2) as usize;
 
+        // Responsive Layout : si la zone est trop petite, on cache le visualiseur
+        let show_bars = inner.height >= 12 && inner.width >= 20;
+
+        let chunks = if show_bars {
+            // Si on a de la place, on utilise des pourcentages (60% liste, 40% bars)
+            Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+                .split(inner)
+        } else {
+            // Sinon, la liste prend toute la place
+            Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(0)])
+                .split(inner)
+        };
+
+        // 1. Rendu de la liste des musiques
         let items: Vec<ListItem> = self
             .tracks
             .iter()
@@ -265,39 +285,80 @@ impl Radio {
                 } else {
                     "  "
                 };
-                ListItem::new(format!("{marker}{name}"))
+                let label = truncate(&format!("{marker}{name}"), list_w);
+                ListItem::new(label)
             })
             .collect();
+
         let list =
             List::new(items).highlight_style(Style::default().fg(Color::Black).bg(Color::Magenta));
         let mut state = ListState::default();
         state.select(Some(self.selected));
         f.render_stateful_widget(list, chunks[0], &mut state);
 
-        let width = chunks[1].width.saturating_sub(2) as usize;
-        let height = chunks[1].height.saturating_sub(1) as usize;
-        let bars = width / 2;
-        let mut rows: Vec<Line> = Vec::with_capacity(height);
-        for row in (0..height).rev() {
-            let mut spans: Vec<Span> = Vec::new();
-            for i in 0..bars {
-                let h = (self.bar(i) * height as f32) as usize;
-                let cell = if h > row { "█" } else { " " };
-                spans.push(Span::styled(cell, Style::default().fg(Color::Green)));
-                spans.push(Span::raw(" "));
+        // 2. Rendu du visualiseur (si la place le permet)
+        if show_bars {
+            let width = chunks[1].width.saturating_sub(2) as usize;
+            let height = chunks[1].height.saturating_sub(1) as usize;
+            let bars = (width / 2).max(1); // Garde-fou si la largeur est minuscule
+
+            let mut rows: Vec<Line> = Vec::with_capacity(height);
+            for row in (0..height).rev() {
+                let mut spans: Vec<Span> = Vec::new();
+                for i in 0..bars {
+                    let h = (self.bar(i) * height as f32) as usize;
+                    let cell = if h > row { "█" } else { " " };
+                    spans.push(Span::styled(cell, Style::default().fg(Color::Green)));
+                    spans.push(Span::raw(" "));
+                }
+                rows.push(Line::from(spans));
             }
-            rows.push(Line::from(spans));
+            f.render_widget(Paragraph::new(rows).alignment(Alignment::Left), chunks[1]);
         }
+
+        // 3. Affichage du statut (en bas de la liste si pas de bars, ou en bas des bars)
         let status = match (&self.now, &self.error) {
             (Some(n), _) => format!("♪ {n}"),
             (None, Some(e)) => e.clone(),
             _ => "(arrêté)".to_string(),
         };
-        rows.push(Line::from(Span::styled(
-            status,
-            Style::default().fg(Color::Cyan),
-        )));
-        f.render_widget(Paragraph::new(rows).alignment(Alignment::Left), chunks[1]);
+
+        let status_area = if show_bars {
+            // Juste en dessous des bars
+            Rect {
+                x: chunks[1].x,
+                y: chunks[1].y + chunks[1].height.saturating_sub(1),
+                width: chunks[1].width,
+                height: 1,
+            }
+        } else {
+            // En bas de la liste
+            Rect {
+                x: chunks[0].x,
+                y: chunks[0].y + chunks[0].height.saturating_sub(1),
+                width: chunks[0].width,
+                height: 1,
+            }
+        };
+
+        f.render_widget(
+            Paragraph::new(truncate(&status, status_area.width as usize))
+                .style(Style::default().fg(Color::Cyan)),
+            status_area,
+        );
+    }
+}
+
+/// Tronque une chaîne à `max` caractères avec « … » si trop longue.
+fn truncate(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let t: String = s.chars().take(max.saturating_sub(1)).collect();
+        format!("{t}…")
     }
 }
 

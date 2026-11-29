@@ -21,11 +21,11 @@
 //!         Self { n: 0 }
 //!     }
 //!
-//!     fn on_event(&mut self, ev: Event, ctx: &mut Context) -> bool {
+//!     fn on_event(&mut self, ev: &Event, ctx: &mut Context) -> bool {
 //!         match ev {
-//!             Event::Key(KeyEvent::Char('+')) => { self.n += 1; ctx.redraw = true; true }
-//!             Event::Key(KeyEvent::Char('-')) => { self.n -= 1; ctx.redraw = true; true }
-//!             Event::Key(KeyEvent::Esc) => { ctx.exit = true; true }
+//!             Event::Key(KeyEvent::Char('+')) => { self.n += 1; ctx.request_redraw(); true }
+//!             Event::Key(KeyEvent::Char('-')) => { self.n = self.n.saturating_sub(1); ctx.request_redraw(); true }
+//!             Event::Key(KeyEvent::Esc) => { ctx.quit(); true }
 //!             _ => false,
 //!         }
 //!     }
@@ -123,7 +123,12 @@ pub trait FunModule: Send + Sync + 'static {
     ///
     /// Retourne `true` si l'événement a été consommé (ne sera pas
     /// propagé aux autres modules ou à zer0gh0st).
-    fn on_event(&mut self, ev: Event, ctx: &mut Context) -> bool;
+    ///
+    /// L'événement est passé **par référence** : il est alloué dans le binaire
+    /// hôte (zer0gh0st) et ne doit jamais être libéré par le module. Un
+    /// `Event::Paste(String)` cloné côté module provoquerait un double free
+    /// (deux allocateurs distincts de part et d'autre de la frontière FFI).
+    fn on_event(&mut self, ev: &Event, ctx: &mut Context) -> bool;
 
     /// Appelé à intervalle régulier (par défaut ~60 FPS).
     ///
@@ -245,7 +250,9 @@ macro_rules! register {
             let module = &mut *(module as *mut $module);
             let ev = &*(ev as *const $crate::Event);
             let ctx = &mut *(ctx as *mut $crate::Context);
-            module.on_event(ev.clone(), ctx)
+            // `ev` est emprunté, JAMAIS cloné : un clone libérerait côté module
+            // une String allouée par l'hôte (double free / corruption du tas).
+            module.on_event(ev, ctx)
         }
 
         /// Appelé à chaque tick.
@@ -301,7 +308,7 @@ macro_rules! register {
 }
 
 /// Version de l'API (pour vérification de compatibilité).
-pub const API_VERSION: u32 = 1;
+pub const API_VERSION: u32 = 2;
 
 /// Vérifie la compatibilité de version.
 #[no_mangle]
