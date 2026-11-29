@@ -354,9 +354,47 @@ pub async fn run_turn_budgeted(
                 name: call.function.name.clone(),
                 args: call.function.arguments.clone(),
             });
-            // `execute_boxed` (effacement de type) : casse le cycle de types
-            // async (l'outil `0box` → débat → sous-agent → outils → …).
-            let result = tools::execute_boxed(&call.function.name, &call.function.arguments).await;
+
+            // Invariant de confirmation (brief §3.2) : une action destructive
+            // (Delete/Shell) doit être confirmée avant exécution. Sans UI
+            // (headless), `confirm::request` retourne Cancel → on n'exécute
+            // jamais en silence.
+            let risk = crate::tui::risk::RiskLevel::classify(
+                &call.function.name,
+                &call.function.arguments,
+            );
+            let result = if risk.is_destructive() {
+                let _ = ui.send(UiEvent::ConfirmRequest {
+                    tool: call.function.name.clone(),
+                    args: call.function.arguments.clone(),
+                    risk,
+                });
+                match crate::confirm::request(
+                    &call.function.name,
+                    &call.function.arguments,
+                    risk,
+                    None,
+                    None,
+                )
+                .await
+                {
+                    crate::confirm::Decision::Confirm => {
+                        tools::execute_boxed(&call.function.name, &call.function.arguments).await
+                    }
+                    crate::confirm::Decision::DryRun => format!(
+                        "[dry-run] action destructive non exécutée : {} {}",
+                        call.function.name, call.function.arguments
+                    ),
+                    crate::confirm::Decision::Cancel => format!(
+                        "[annulé] action destructive refusée par l'utilisateur : {} {}",
+                        call.function.name, call.function.arguments
+                    ),
+                }
+            } else {
+                // `execute_boxed` (effacement de type) : casse le cycle de types
+                // async (l'outil `0box` → débat → sous-agent → outils → …).
+                tools::execute_boxed(&call.function.name, &call.function.arguments).await
+            };
             let _ = ui.send(UiEvent::ToolResult(result.clone()));
             let tool_msg = if options.tools_mode == ToolsMode::Prompt {
                 // Pas de rôle `tool` sans `tool_calls` : on répond en `user`.

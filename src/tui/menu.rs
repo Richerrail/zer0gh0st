@@ -55,6 +55,7 @@ pub const TREE: &[Node] = &[
     n("clear", "/clear"),
     n("history", "/history"),
     n("compact", "/compact"),
+    n("resume", "/resume"),
     n("context", "/context"),
     n("think", "/think"),
     n("work", "/work"),
@@ -241,9 +242,10 @@ pub const TREE: &[Node] = &[
     g(
         "fun",
         &[
+            n("ouvrir (fun)", "/fun"),
             n("list", "/fun list"),
+            n("open", "/fun open"),
             n("reload", "/fun reload"),
-            n("dir", "/fun dir"),
             n("zer0build", "/zer0build"),
         ],
     ),

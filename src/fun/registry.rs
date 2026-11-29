@@ -118,9 +118,27 @@ impl FunRegistry {
     pub fn reload_module(&mut self, name: &str) -> Result<()> {
         let path = self.modules_dir.join(format!("{}.so", name));
 
-        if !path.exists() {
-            return Err(anyhow!("module '{}' non trouvé: {}", name, path.display()));
-        }
+        // Introuvable sous `<name>.so` : on cherche un .so dont le meta.name
+            // correspond (tolère les noms de fichiers `zer0fun_<name>.so`).
+        let path = if path.exists() {
+            path
+        } else {
+            let mut found = None;
+            if let Ok(rd) = std::fs::read_dir(&self.modules_dir) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.extension().map(|x| x == "so").unwrap_or(false) {
+                        if let Ok(m) = LoadedModule::load(&p, self.verify_signatures) {
+                            if m.meta.name == name {
+                                found = Some(p);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            found.ok_or_else(|| anyhow!("module '{}' non trouvé dans {}", name, self.modules_dir.display()))?
+        };
 
         self.load_module(&path)?;
         log::info!("Module '{}' rechargé", name);

@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Poignée de tiroir + lueur rouge (thème `noir-rouge`).
 //!
 //! Deux choses vivent ici :
