@@ -25,6 +25,7 @@ pub struct HeaderInfo {
     pub radio_on: bool,
     /// Nom du module fun actif (ex: "radio"), si présent.
     pub module: Option<String>,
+    #[allow(dead_code)]
     pub rainbow: ratatui::style::Color,
     // Sous-titre.
     pub workspace: String,
@@ -94,8 +95,19 @@ pub fn draw(f: &mut Frame, area: Rect, info: &HeaderInfo) -> HeaderHit {
         ..area
     };
 
-    // Gauche : titre + session (padding 1).
+    // Gauche : 6 LED statiques + titre + session (padding 1).
     let mut left: Vec<Span<'static>> = vec![Span::raw(" ")];
+    for c in [
+        ratatui::style::Color::Rgb(248, 81, 73),
+        ratatui::style::Color::Rgb(210, 153, 34),
+        ratatui::style::Color::Rgb(63, 185, 80),
+        ratatui::style::Color::Rgb(88, 166, 255),
+        ratatui::style::Color::Rgb(188, 140, 255),
+        ratatui::style::Color::Rgb(255, 123, 200),
+    ] {
+        left.push(Span::styled("●", Style::default().fg(c)));
+    }
+    left.push(Span::raw(" "));
     left.push(Span::styled(
         "zer0gh0st",
         Style::default()
@@ -192,12 +204,12 @@ pub fn draw(f: &mut Frame, area: Rect, info: &HeaderInfo) -> HeaderHit {
         header_area,
     );
 
-    // Séparateur fin (1px) : arc-en-ciel si l'agent travaille, sinon gris discret.
+    // Séparateur fin (1px) : couleur neutre fixe (plus d'animation arc-en-ciel).
     let line = "─".repeat(area.width as usize);
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(
             line,
-            Style::default().fg(info.rainbow),
+            Style::default().fg(ratatui::style::Color::Rgb(48, 54, 61)),
         ))),
         border_area,
     );
