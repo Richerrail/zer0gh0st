@@ -20,10 +20,12 @@ pub struct HeaderInfo {
     pub safe_mode: bool,
     pub zc_on: bool,
     pub mic_on: bool,
+    pub think: bool,
     #[allow(dead_code)]
     pub radio_on: bool,
     /// Nom du module fun actif (ex: "radio"), si présent.
     pub module: Option<String>,
+    #[allow(dead_code)]
     pub rainbow: ratatui::style::Color,
     // Sous-titre.
     pub workspace: String,
@@ -40,6 +42,7 @@ impl Default for HeaderInfo {
             safe_mode: true,
             zc_on: false,
             mic_on: false,
+            think: false,
             radio_on: false,
             module: None,
             rainbow: palette::BORDER,
@@ -79,7 +82,12 @@ fn badge(text: &str, fg: ratatui::style::Color, filled: bool) -> Span<'static> {
 }
 
 /// Dessine le header. Retourne le Rect du bouton STOP (pour le clic souris).
-pub fn draw(f: &mut Frame, area: Rect, info: &HeaderInfo) -> Option<Rect> {
+pub struct HeaderHit {
+    pub stop: Option<Rect>,
+    pub think: Option<Rect>,
+}
+
+pub fn draw(f: &mut Frame, area: Rect, info: &HeaderInfo) -> HeaderHit {
     let header_area = Rect { height: 1, ..area };
     let border_area = Rect {
         y: area.y + 1,
@@ -87,8 +95,19 @@ pub fn draw(f: &mut Frame, area: Rect, info: &HeaderInfo) -> Option<Rect> {
         ..area
     };
 
-    // Gauche : titre + session (padding 1).
+    // Gauche : 6 LED statiques + titre + session (padding 1).
     let mut left: Vec<Span<'static>> = vec![Span::raw(" ")];
+    for c in [
+        ratatui::style::Color::Rgb(248, 81, 73),
+        ratatui::style::Color::Rgb(210, 153, 34),
+        ratatui::style::Color::Rgb(63, 185, 80),
+        ratatui::style::Color::Rgb(88, 166, 255),
+        ratatui::style::Color::Rgb(188, 140, 255),
+        ratatui::style::Color::Rgb(255, 123, 200),
+    ] {
+        left.push(Span::styled("●", Style::default().fg(c)));
+    }
+    left.push(Span::raw(" "));
     left.push(Span::styled(
         "zer0gh0st",
         Style::default()
@@ -104,66 +123,101 @@ pub fn draw(f: &mut Frame, area: Rect, info: &HeaderInfo) -> Option<Rect> {
     }
     f.render_widget(Paragraph::new(Line::from(left)), header_area);
 
-    // Droite : badges dans l'ordre exact.
-    let mut right: Vec<Span<'static>> = Vec::new();
-    if let Some(m) = &info.module {
-        right.push(badge(&format!("⚛ {m}"), palette::BLUE, true));
+    // Droite : badges (span, largeur) dans l'ordre exact.
+    fn pair(sp: Span<'static>) -> (Span<'static>, u16) {
+        let w = sp.content.chars().count() as u16;
+        (sp, w)
     }
-    right.push(badge(
-        if info.zc_on {
-            "🌸 zer0chan"
-        } else {
-            "🌸 zer0chan · F8"
-        },
-        PURPLE,
-        info.zc_on,
-    ));
-    right.push(badge(
-        if info.mic_on {
-            "📣 micro"
-        } else {
-            "📣 micro · F10"
-        },
-        if info.mic_on { GREEN } else { RED },
-        info.mic_on,
-    ));
-    right.push(badge("⛨ MODE SÛR", GREEN, info.safe_mode));
-    // Bouton STOP (rouge, cliquable).
-    let stop_text = " ✋🏻 stop ESC ";
-    right.push(Span::styled(
-        stop_text,
-        Style::default()
-            .fg(ratatui::style::Color::Rgb(255, 255, 255))
-            .bg(RED)
-            .add_modifier(Modifier::BOLD),
-    ));
+    let mut right: Vec<(Span<'static>, u16)> = Vec::new();
+    {
+        if let Some(m) = &info.module {
+            right.push(pair(badge(&format!("⚛ {m}"), palette::BLUE, true)));
+        }
+        right.push(pair(badge(
+            if info.zc_on {
+                "🌸 zer0chan"
+            } else {
+                "🌸 zer0chan · F8"
+            },
+            PURPLE,
+            info.zc_on,
+        )));
+        right.push(pair(badge(
+            if info.mic_on {
+                "📣 micro"
+            } else {
+                "📣 micro · F10"
+            },
+            if info.mic_on { GREEN } else { RED },
+            info.mic_on,
+        )));
+        // Badge think (cliquable, F11).
+        let think_text = format!(" 🧠 think {} ", if info.think { "ON" } else { "OFF" });
+        let think_w = think_text.chars().count() as u16;
+        let think_span = Span::styled(
+            think_text,
+            Style::default()
+                .fg(if info.think { GREEN } else { palette::MUTED })
+                .bg(palette::PANEL)
+                .add_modifier(Modifier::BOLD),
+        );
+        right.push((think_span, think_w));
+        right.push(pair(badge("⛨ MODE SÛR", GREEN, info.safe_mode)));
+        // Bouton STOP (rouge, cliquable).
+        let stop_text = " ✋🏻 stop ESC ";
+        let stop_w = stop_text.chars().count() as u16;
+        right.push((
+            Span::styled(
+                stop_text,
+                Style::default()
+                    .fg(ratatui::style::Color::Rgb(255, 255, 255))
+                    .bg(RED)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            stop_w,
+        ));
+    }
 
-    // Calcule le Rect du bouton STOP (dernier badge, aligné à droite).
-    let stop_w = stop_text.chars().count() as u16;
-    let stop_x = area.x + area.width.saturating_sub(stop_w);
-    let stop_rect = Rect {
-        x: stop_x,
-        y: area.y,
-        width: stop_w,
-        height: 1,
-    };
+    // Rect cliquables (stop, think) par largeur cumulée depuis la droite.
+    let total_w: u16 = right.iter().map(|(_, w)| *w).sum();
+    let mut x = area.x + area.width.saturating_sub(total_w);
+    let mut stop_rect = None;
+    let mut think_rect = None;
+    for (sp, w) in &right {
+        let rect = Rect {
+            x,
+            y: area.y,
+            width: *w,
+            height: 1,
+        };
+        if sp.content.contains("stop ESC") {
+            stop_rect = Some(rect);
+        } else if sp.content.contains("think") {
+            think_rect = Some(rect);
+        }
+        x += *w;
+    }
 
+    let spans: Vec<Span<'static>> = right.into_iter().map(|(sp, _)| sp).collect();
     f.render_widget(
-        Paragraph::new(Line::from(right)).alignment(ratatui::layout::Alignment::Right),
+        Paragraph::new(Line::from(spans)).alignment(ratatui::layout::Alignment::Right),
         header_area,
     );
 
-    // Séparateur fin (1px) : arc-en-ciel si l'agent travaille, sinon gris discret.
+    // Séparateur fin (1px) : couleur neutre fixe (plus d'animation arc-en-ciel).
     let line = "─".repeat(area.width as usize);
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(
             line,
-            Style::default().fg(info.rainbow),
+            Style::default().fg(ratatui::style::Color::Rgb(48, 54, 61)),
         ))),
         border_area,
     );
 
-    Some(stop_rect)
+    HeaderHit {
+        stop: stop_rect,
+        think: think_rect,
+    }
 }
 
 /// Sous-titre : workspace/branch (gauche) + compteurs (droite, vert).
@@ -220,7 +274,7 @@ mod tests {
         let mut term = Terminal::new(backend).unwrap();
         let mut stop = None;
         term.draw(|f| {
-            stop = draw(f, Rect::new(0, 0, 120, 2), &info);
+            stop = draw(f, Rect::new(0, 0, 120, 2), &info).stop;
         })
         .unwrap();
         let buf = term.backend().buffer();
