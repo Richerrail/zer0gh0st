@@ -7,6 +7,7 @@
 
 pub mod agent;
 pub mod apis;
+pub mod attribution;
 pub mod audit;
 pub mod budget;
 pub mod cancel;
