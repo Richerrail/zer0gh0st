@@ -225,6 +225,8 @@ pub struct App {
     pub btn_vote_up: Option<Rect>,
     /// Rect du bouton STOP du header (clic souris d'urgence).
     pub btn_stop: Option<Rect>,
+    /// Rect du badge think (clic souris).
+    pub btn_think: Option<Rect>,
     pub btn_vote_down: Option<Rect>,
     /// Sélection souris (texte affiché à l'écran).
     pub sel_anchor: Option<(u16, u16)>,
@@ -450,6 +452,7 @@ pub async fn run(
         vote_starred: None,
         btn_vote_up: None,
         btn_stop: None,
+        btn_think: None,
         btn_vote_down: None,
         sel_anchor: None,
         sel_head: None,
@@ -4553,6 +4556,14 @@ fn handle_input(ev: Event, app: &mut App, ui_tx: &UnboundedSender<UiEvent>) {
             request_stop(app);
             return;
         }
+        // Badge think : clic → bascule le mode réflexion (propagé au prochain tour).
+        if matches!(me.kind, MouseEventKind::Down(MouseButton::Left)) && inside(app.btn_think) {
+            app.thinking = !app.thinking;
+            let state = if app.thinking { "ON" } else { "OFF" };
+            app.messages
+                .push(ChatMessage::notice(format!("🧠 think: {state}")));
+            return;
+        }
         match me.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 // Les boutons (pouces, 0chan, micro) passent avant la sélection
@@ -5183,6 +5194,13 @@ fn handle_input(ev: Event, app: &mut App, ui_tx: &UnboundedSender<UiEvent>) {
                     app.focus_sidebar = !app.focus_sidebar;
                     app.sidebar_sel = 0;
                 }
+            }
+            KeyCode::F(11) => {
+                // F11 : bascule le mode réflexion (propagé au prochain tour).
+                app.thinking = !app.thinking;
+                let state = if app.thinking { "ON" } else { "OFF" };
+                app.messages
+                    .push(ChatMessage::notice(format!("🧠 think: {state}")));
             }
             KeyCode::PageUp => {
                 app.auto_scroll = false;
@@ -6275,7 +6293,9 @@ fn draw_agent(f: &mut Frame, area: Rect, app: &mut App) {
 
     // Header épuré + sous-titre (maquette).
     let info = build_header_info(app);
-    app.btn_stop = header::draw(f, chunks[0], &info);
+    let hit = header::draw(f, chunks[0], &info);
+    app.btn_stop = hit.stop;
+    app.btn_think = hit.think;
     header::draw_sub(f, chunks[1], &info);
 
     // Thème `paper` : le chat vit dans un champ de plan (cadre gradué + trame),
@@ -6335,6 +6355,7 @@ fn build_header_info(app: &App) -> header::HeaderInfo {
         safe_mode: !app.code_exec,
         zc_on: app.zc.on,
         mic_on,
+        think: app.thinking,
         radio_on: app.mode == crate::fun::Mode::Radio
             || app.side_mode == Some(crate::fun::Mode::Radio),
         module,
@@ -7662,6 +7683,7 @@ mod tests {
             vote_starred: None,
             btn_vote_up: None,
             btn_stop: None,
+            btn_think: None,
             btn_vote_down: None,
             sel_anchor: None,
             sel_head: None,
