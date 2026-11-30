@@ -99,6 +99,50 @@ impl Default for Limits {
     }
 }
 
+/// Attribution OpenRouter : le nom de l'app dans le tableau de bord (colonne « App »).
+///
+/// Sans ces en-têtes, OpenRouter affiche « Unknown » pour tout le trafic de la
+/// passerelle. La passerelle étant le **dernier** point de contact avec
+/// l'upstream, c'est ici que l'attribution est assurée.
+///
+/// Les constantes sont dupliquées à la main : `zer0-gw` ne lie **pas** la lib
+/// `zer0` (la passerelle qui détient les clés ne doit pas embarquer le code de
+/// l'agent). Elles doivent rester identiques à `src/attribution.rs`.
+const OPENROUTER_ATTRIBUTION: [(&str, &str); 3] = [
+    ("HTTP-Referer", "https://github.com/Richerrail/zer0gh0st"),
+    ("X-OpenRouter-Title", "ZER0|GH0ST"),
+    ("X-OpenRouter-Categories", "cli-agent"),
+];
+
+/// En-têtes de la requête entrante relayés vers l'upstream.
+///
+/// - `content-type` / `accept` : structurels, indispensables au routage.
+/// - `http-referer`, `x-title`, `x-openrouter-title`, `x-openrouter-categories` :
+///   attribution. Ils sont posés par l'agent (`src/attribution.rs`) — les
+///   **relayer** est indispensable, sinon ils s'arrêtent ici et OpenRouter
+///   affiche « Unknown ».
+/// - `x-session-id` : affinité de session (sticky routing + cache prompt).
+///   Opaque pour l'upstream, sans effet de bord.
+const FORWARDED_HEADERS: [&str; 7] = [
+    "content-type",
+    "accept",
+    "http-referer",
+    "x-title",
+    "x-openrouter-title",
+    "x-openrouter-categories",
+    "x-session-id",
+];
+
+/// `true` si la requête entrante porte déjà une attribution (l'agent l'a posée).
+///
+/// Si oui, on ne l'écrase pas : la valeur de l'agent prime (l'utilisateur peut
+/// l'avoir surchargée via `models.json`).
+fn has_attribution(headers: &HeaderMap) -> bool {
+    headers.contains_key("http-referer")
+        || headers.contains_key("x-title")
+        || headers.contains_key("x-openrouter-title")
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct ProviderCfg {
     /// Base du provider, sans le suffixe `/v1/...`.
@@ -472,9 +516,17 @@ async fn proxy(
         .http
         .request(rm, &url)
         .timeout(Duration::from_secs(state.cfg.limits.upstream_timeout_secs));
-    for name in ["content-type", "accept"] {
+    for name in FORWARDED_HEADERS {
         if let Some(v) = headers.get(name) {
             req = req.header(name, v);
+        }
+    }
+    // Attribution par défaut : si l'agent n'en a pas posé (client tiers, appel
+    // direct à la passerelle), c'est la passerelle qui l'assure — c'est elle
+    // qui parle à OpenRouter.
+    if provider_id == "openrouter" && !has_attribution(&headers) {
+        for (name, value) in OPENROUTER_ATTRIBUTION {
+            req = req.header(name, value);
         }
     }
     if query_auth.is_none() {
@@ -1003,6 +1055,52 @@ mod tests {
         assert!(constant_time_eq(b"abc", b"abc"));
         assert!(!constant_time_eq(b"abc", b"abd"));
         assert!(!constant_time_eq(b"abc", b"ab"));
+    }
+
+    #[test]
+    fn attribution_headers_are_relayed_not_dropped() {
+        // Régression : la passerelle ne relayait que `content-type`/`accept`.
+        // Les en-têtes d'attribution posés par l'agent s'arrêtaient donc à la
+        // frontière, et OpenRouter affichait « Unknown » pour tout le trafic.
+        for name in [
+            "http-referer",
+            "x-title",
+            "x-openrouter-title",
+            "x-openrouter-categories",
+            "x-session-id",
+        ] {
+            assert!(
+                FORWARDED_HEADERS.contains(&name),
+                "{name} doit être relayé vers l'upstream"
+            );
+        }
+    }
+
+    #[test]
+    fn incoming_attribution_is_detected() {
+        let mut hs = HeaderMap::new();
+        assert!(!has_attribution(&hs));
+        // `HeaderMap` normalise en minuscules : la casse du client n'importe pas.
+        hs.insert("HTTP-Referer", "https://x".parse().unwrap());
+        assert!(has_attribution(&hs));
+    }
+
+    #[test]
+    fn gateway_attribution_is_pinned() {
+        // La passerelle ne lie pas la lib (elle détient les clés) : les
+        // constantes sont dupliquées. Ce test les fige pour attraper la dérive.
+        assert_eq!(
+            OPENROUTER_ATTRIBUTION[0],
+            ("HTTP-Referer", "https://github.com/Richerrail/zer0gh0st")
+        );
+        assert_eq!(
+            OPENROUTER_ATTRIBUTION[1],
+            ("X-OpenRouter-Title", "ZER0|GH0ST")
+        );
+        assert_eq!(
+            OPENROUTER_ATTRIBUTION[2],
+            ("X-OpenRouter-Categories", "cli-agent")
+        );
     }
 
     fn pcfg(base: &str, allowed: Option<Vec<&str>>) -> ProviderCfg {

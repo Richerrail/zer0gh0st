@@ -103,9 +103,13 @@ pub async fn list(
 
     let mut req = http.get(&url);
     if provider.id == "openrouter" {
-        req = req
-            .header("HTTP-Referer", "https://github.com/omar0/ZER0v1")
-            .header("X-Title", "Zer0");
+        // Source unique : `crate::attribution` (le listing et le chat doivent
+        // porter le même nom d'app, sinon le tableau de bord fractionne l'agent
+        // en deux lignes). La version ne va pas dans le titre : OpenRouter
+        // grouperait chaque release séparément.
+        for (name, value) in crate::attribution::headers() {
+            req = req.header(name, value);
+        }
     }
     if let Some(k) = gw_key.as_deref() {
         req = req.bearer_auth(k);

@@ -794,15 +794,20 @@ pub fn parse_prompt_tool_calls(content: &str) -> (String, Vec<ToolCall>) {
 
 /// En-têtes d'attribution envoyés à OpenRouter (tableau de bord + `HTTP-Referer`).
 ///
-/// La version précédente avait `zer0gh0st/0.5.5` et `github.com/richerrail/...`
-/// écrits en dur à deux endroits : version fausse dès la 0.5.6, et mauvaise
-/// casse de l'organisation. Une seule source : `CARGO_PKG_VERSION` + `update::REPO`.
+/// Source unique : `crate::attribution`. Le nom est **stable** (sans version) :
+/// OpenRouter groupe les requêtes par nom d'app, une version dans le titre
+/// créerait une nouvelle app à chaque release. La version reste dans le
+/// `User-Agent`.
+///
+/// ⚠️ Ces en-têtes ne suffisent pas : la passerelle (`zer0-gw`) doit les relayer
+/// vers l'upstream, sinon ils s'arrêtent à la frontière et OpenRouter affiche
+/// toujours « Unknown ». Voir `FORWARDED_HEADERS` dans `src/bin/zer0-gw.rs`.
 fn attribution(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-    req.header(
-        "HTTP-Referer",
-        format!("https://github.com/{}", crate::update::REPO),
-    )
-    .header("X-Title", concat!("ZER0|GH0ST/", env!("CARGO_PKG_VERSION")))
+    let mut req = req;
+    for (name, value) in crate::attribution::headers() {
+        req = req.header(name, value);
+    }
+    req
 }
 
 /// Retire les tokens spéciaux qui fuient (`<|im_end|>`, `<|eot_id|>`…).
@@ -999,9 +1004,12 @@ mod tests {
 
     #[test]
     fn attribution_uses_a_single_source_of_truth() {
-        let title = concat!("ZER0|GH0ST/", env!("CARGO_PKG_VERSION"));
-        assert!(title.starts_with("ZER0|GH0ST/"));
+        // Le titre est stable (pas de version) : OpenRouter groupe par nom d'app.
+        assert_eq!(crate::attribution::APP_TITLE, "ZER0|GH0ST");
         assert_eq!(crate::update::REPO, "Richerrail/zer0gh0st");
+        let h = crate::attribution::headers();
+        assert_eq!(h[0].1, "https://github.com/Richerrail/zer0gh0st");
+        assert_eq!(h[1].1, "ZER0|GH0ST");
     }
 
     #[test]
