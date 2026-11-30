@@ -6356,6 +6356,8 @@ fn build_header_info(app: &App) -> header::HeaderInfo {
         zc_on: app.zc.on,
         mic_on,
         think: app.thinking,
+        working: app.streaming,
+        led_step: (app.anim_phase as usize / 37) % 6,
         radio_on: app.mode == crate::fun::Mode::Radio
             || app.side_mode == Some(crate::fun::Mode::Radio),
         module,

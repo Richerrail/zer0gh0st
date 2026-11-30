@@ -27,6 +27,10 @@ pub struct HeaderInfo {
     pub module: Option<String>,
     #[allow(dead_code)]
     pub rainbow: ratatui::style::Color,
+    /// L'agent travaille (LED animées).
+    pub working: bool,
+    /// Index de la LED allumée (0..6) quand `working`.
+    pub led_step: usize,
     // Sous-titre.
     pub workspace: String,
     pub branch: String,
@@ -46,6 +50,8 @@ impl Default for HeaderInfo {
             radio_on: false,
             module: None,
             rainbow: palette::BORDER,
+            working: false,
+            led_step: 0,
             workspace: "~".into(),
             branch: String::new(),
             tool_calls: 0,
@@ -95,17 +101,24 @@ pub fn draw(f: &mut Frame, area: Rect, info: &HeaderInfo) -> HeaderHit {
         ..area
     };
 
-    // Gauche : 6 LED statiques + titre + session (padding 1).
+    // Gauche : 6 LED (statiques au repos, chenillard 500 ms quand l'agent
+    // travaille) + titre + session (padding 1).
     let mut left: Vec<Span<'static>> = vec![Span::raw(" ")];
-    for c in [
+    let leds = [
         ratatui::style::Color::Rgb(248, 81, 73),
         ratatui::style::Color::Rgb(210, 153, 34),
         ratatui::style::Color::Rgb(63, 185, 80),
         ratatui::style::Color::Rgb(88, 166, 255),
         ratatui::style::Color::Rgb(188, 140, 255),
         ratatui::style::Color::Rgb(255, 123, 200),
-    ] {
-        left.push(Span::styled("●", Style::default().fg(c)));
+    ];
+    let dim = ratatui::style::Color::Rgb(48, 54, 61);
+    for (i, c) in leds.iter().enumerate() {
+        let lit = !info.working || i == info.led_step % 6;
+        left.push(Span::styled(
+            "●",
+            Style::default().fg(if lit { *c } else { dim }),
+        ));
     }
     left.push(Span::raw(" "));
     left.push(Span::styled(
