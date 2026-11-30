@@ -198,6 +198,10 @@ pub struct App {
     pub sidebar_scroll: u16,
     /// Scroll max de la sidebar (renvoyé par le rendu).
     pub sidebar_max: u16,
+    /// L'usage réel a-t-il été loggé pour ce tour ?
+    pub usage_logged_turn: bool,
+    /// Estimation des tokens des schémas d'outils (ajoutée à l'input).
+    pub tools_tokens: usize,
     /// Focus clavier sur la sidebar (Tab) + index du panneau sélectionné.
     pub focus_sidebar: bool,
     pub sidebar_sel: usize,
@@ -438,6 +442,8 @@ pub async fn run(
         card_by_msg: std::collections::HashMap::new(),
         sidebar_scroll: 0,
         sidebar_max: 0,
+        usage_logged_turn: false,
+        tools_tokens: 0,
         focus_sidebar: false,
         sidebar_sel: 0,
         focus_panel: false,
@@ -625,6 +631,16 @@ pub async fn run(
             }
         }
     }
+
+    // Estimation des tokens des schémas d'outils (ajoutée à l'input affiché/loggé).
+    app.tools_tokens = serde_json::to_string(
+        &app.all_tools
+            .iter()
+            .map(ToolSpec::to_openai)
+            .collect::<Vec<_>>(),
+    )
+    .map(|s| s.chars().count() / 4)
+    .unwrap_or(0);
 
     probe_context(&app, &ui_tx);
 
@@ -5351,6 +5367,23 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
             app.confirm_mode = true;
             app.focus_panel = false;
         }
+        UiEvent::Usage {
+            input,
+            output,
+            cached,
+            cost,
+        } => {
+            let model = if app.active_endpoint.is_empty() {
+                app.model.clone()
+            } else {
+                app.active_endpoint.clone()
+            };
+            crate::session::log_usage(&model, input, output, cost);
+            app.usage_logged_turn = true;
+            app.messages.push(ChatMessage::notice(format!(
+                "🪙 usage · in {input} · out {output} · cache {cached} · ${cost:.4}"
+            )));
+        }
         UiEvent::ToolResult(r) => {
             let first = r.lines().next().unwrap_or("").to_string();
             // Passe la dernière carte « ◐ en cours » à « ● terminé ».
@@ -5395,6 +5428,19 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
                 let _ = crate::convo::append(m);
             }
             app.conversation = full;
+            // Log d'usage : réel si le provider l'a fourni (UiEvent::Usage),
+            // sinon estimation (fallback) — une seule fois par tour.
+            if !app.usage_logged_turn {
+                let model = if app.active_endpoint.is_empty() {
+                    app.model.clone()
+                } else {
+                    app.active_endpoint.clone()
+                };
+                let input_tokens = estimate_tokens(app) as u64;
+                let output_tokens = (assistant_text.chars().count() / 4) as u64;
+                crate::session::log_usage(&model, input_tokens, output_tokens, 0.0);
+            }
+            app.usage_logged_turn = false;
             if crate::cancel::is_cancelled() {
                 app.messages.push(ChatMessage::notice(
                     "⏹ agent interrompu. Les actions déjà effectuées ne sont pas annulées.",
@@ -7499,13 +7545,15 @@ fn draw_footer_legacy(f: &mut Frame, area: Rect, app: &mut App) {
 
 #[allow(dead_code)]
 fn estimate_tokens(app: &App) -> usize {
-    let chars: usize = app
+    // Inclut le prompt système + les schémas d'outils (sinon l'input est sous-compté).
+    let sys: usize = app.system.chars().count();
+    let msgs: usize = app
         .messages
         .iter()
         .filter_map(|m| m.content.as_ref())
         .map(|c| c.chars().count())
         .sum();
-    chars / 4
+    (sys + msgs) / 4 + app.tools_tokens
 }
 
 /// Largeur en colonnes d'un texte (emoji = 2, combinants = 0).
@@ -7711,6 +7759,8 @@ mod tests {
             card_by_msg: std::collections::HashMap::new(),
             sidebar_scroll: 0,
             sidebar_max: 0,
+            usage_logged_turn: false,
+            tools_tokens: 0,
             focus_sidebar: false,
             sidebar_sel: 0,
         }

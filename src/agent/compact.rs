@@ -106,6 +106,17 @@ pub async fn compact_now(
         {
             Ok((summary, _, _)) if !summary.trim().is_empty() => {
                 let summary = summary.trim().to_string();
+                // RAG : indexe les anciens tours dans knowledge.db (best-effort,
+                // sans embeddings) pour les ré-injecter par pertinence aux tours
+                // suivants — le contexte ne grossit plus, on retrouve l'utile.
+                for m in &messages[..split] {
+                    if let Some(c) = &m.content {
+                        if c.trim().is_empty() {
+                            continue;
+                        }
+                        let _ = crate::knowledge::add("history", &m.role, c, false).await;
+                    }
+                }
                 let mut out = Vec::with_capacity(recent.len() + 1);
                 out.push(ChatMessage::assistant(
                     format!("[Résumé des échanges précédents]\n{summary}"),

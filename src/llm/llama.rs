@@ -197,6 +197,30 @@ impl ApiClient {
             msgs.push(m.to_wire_json());
         }
 
+        // Cache d'input (prompt caching) : marque le prompt système comme bloc
+        // « ephemeral » pour Anthropic / OpenRouter. Le préfixe système (stable)
+        // est alors mis en cache côté provider → `cached_tokens` renvoyé dans
+        // l'usage (affiché + loggé). Sans effet sur les autres providers.
+        let cache_enabled =
+            self.base_url.contains("openrouter") || self.base_url.contains("anthropic");
+        if cache_enabled {
+            if let Some(sys) = msgs.first_mut() {
+                sys["content"] = json!([{
+                    "type": "text",
+                    "text": system,
+                    "cache_control": { "type": "ephemeral" }
+                }]);
+            }
+            // Cache incrémental : marque aussi le DERNIER message → le provider
+            // met en cache système + historique jusqu'à ce point. Au tour suivant,
+            // ce préfixe est réutilisé (cached_tokens ↑). 2 points de cache (<= 4).
+            if msgs.len() > 1 {
+                if let Some(last) = msgs.last_mut() {
+                    mark_cache_control(last);
+                }
+            }
+        }
+
         let mut body = json!({
             "model": self.model,
             "messages": msgs,
@@ -216,6 +240,10 @@ impl ApiClient {
         // « openrouter » couvre l'URL directe (openrouter.ai) et la passerelle (/openrouter/v1).
         if self.base_url.contains("openrouter") {
             body["reasoning"] = json!({ "enabled": options.thinking });
+            // Demande l'usage réel (tokens + cache + coût) dans le flux.
+            if options.stream {
+                body["stream_options"] = json!({ "include_usage": true });
+            }
         }
 
         if options.tools_mode == ToolsMode::Native && !tools.is_empty() {
@@ -358,6 +386,20 @@ impl ApiClient {
                 Ok(c) => c,
                 Err(_) => continue,
             };
+            // Usage réel (OpenRouter) : tokens + cache + coût → TUI.
+            if let Some(u) = &chunk.usage {
+                let cached = u
+                    .prompt_tokens_details
+                    .as_ref()
+                    .map(|d| d.cached_tokens)
+                    .unwrap_or(0);
+                let _ = ui.send(UiEvent::Usage {
+                    input: u.prompt_tokens,
+                    output: u.completion_tokens,
+                    cached,
+                    cost: u.cost.unwrap_or(0.0),
+                });
+            }
             for choice in chunk.choices {
                 if choice.finish_reason.is_some() {
                     terminal = true;
@@ -577,6 +619,24 @@ impl ApiClient {
 /// Détecte un 429 **définitif** (quota journalier, crédits épuisés) d'après le
 /// corps renvoyé par le provider. Retourne un message court, ou `None` si la
 /// limite est probablement passagère (rafale par minute).
+/// Ajoute `cache_control: ephemeral` au contenu d'un message (string → bloc
+/// texte ; tableau → dernier bloc). Best-effort, sans effet si pas de contenu.
+fn mark_cache_control(msg: &mut serde_json::Value) {
+    let is_str = matches!(msg.get("content"), Some(serde_json::Value::String(_)));
+    if is_str {
+        let text = msg["content"].as_str().unwrap_or("").to_string();
+        msg["content"] = json!([{
+            "type": "text",
+            "text": text,
+            "cache_control": { "type": "ephemeral" }
+        }]);
+    } else if let Some(arr) = msg.get_mut("content").and_then(|c| c.as_array_mut()) {
+        if let Some(last) = arr.last_mut() {
+            last["cache_control"] = json!({ "type": "ephemeral" });
+        }
+    }
+}
+
 fn definitive_quota(body: &str) -> Option<String> {
     let b = body.to_ascii_lowercase();
     let daily = b.contains("free-models-per-day")
@@ -955,6 +1015,30 @@ mod tests {
 struct StreamChunk {
     #[serde(default)]
     choices: Vec<StreamChoice>,
+    /// Bloc d'usage (OpenRouter, si `stream_options.include_usage`).
+    #[serde(default)]
+    usage: Option<StreamUsage>,
+}
+
+#[derive(Deserialize, Default)]
+struct StreamUsage {
+    #[serde(default)]
+    prompt_tokens: u64,
+    #[serde(default)]
+    completion_tokens: u64,
+    #[serde(default)]
+    #[allow(dead_code)]
+    total_tokens: u64,
+    #[serde(default)]
+    cost: Option<f64>,
+    #[serde(default)]
+    prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+#[derive(Deserialize, Default)]
+struct PromptTokensDetails {
+    #[serde(default)]
+    cached_tokens: u64,
 }
 
 #[derive(Deserialize)]

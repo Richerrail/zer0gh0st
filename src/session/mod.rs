@@ -468,6 +468,33 @@ pub fn now_rfc3339() -> String {
     now_stamp().1
 }
 
+/// Append une ligne d'usage (tokens/coût) dans `~/.local/share/zer0gh0st/usage.jsonl`.
+/// Best-effort : ne casse jamais le tour si l'écriture échoue.
+pub fn log_usage(model: &str, input_tokens: u64, output_tokens: u64, cost: f64) {
+    let dir = dirs::data_dir()
+        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".local/share"))
+        .join("zer0gh0st");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("usage.jsonl");
+    let line = serde_json::json!({
+        "timestamp": now_rfc3339(),
+        "model": model,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cost": cost,
+    });
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "{line}");
+        let _ = f.flush();
+    }
+}
+
 /// Crée une nouvelle session (dossier + Header + meta.json atomique).
 /// Retourne `(id, writer, meta)`.
 pub fn create_session(
