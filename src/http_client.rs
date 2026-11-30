@@ -21,7 +21,7 @@ pub static BLOCKING_CLIENT: Lazy<reqwest::blocking::Client> = Lazy::new(|| {
         .pool_max_idle_per_host(2)
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(20))
-        .user_agent("zer0gh0st/0.7.51")
+        .user_agent(concat!("zer0gh0st/", env!("CARGO_PKG_VERSION")))
         .build()
         .expect("failed to build shared blocking reqwest client")
 });
