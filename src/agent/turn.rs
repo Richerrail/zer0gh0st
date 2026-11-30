@@ -56,6 +56,28 @@ fn failure_message(last_err: &str, skipped: &[String]) -> String {
 ///
 /// La conversation garde le diff complet (l'utilisateur le lit, replié ou non) ;
 /// le modèle, lui, n'a pas besoin de relire ce qu'il vient d'écrire.
+/// Plafonne une sortie d'outil volumineuse : garde la tête + la queue et
+/// résume le milieu. Réduit le contexte envoyé au modèle.
+fn cap_output(s: &str) -> String {
+    const MAX: usize = 4_000;
+    if s.len() <= MAX {
+        return s.to_string();
+    }
+    let head = MAX / 3;
+    let tail = MAX / 3;
+    let head_s: String = s.chars().take(head).collect();
+    let tail_s: String = s
+        .chars()
+        .rev()
+        .take(tail)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let hidden = s.len().saturating_sub(head + tail);
+    format!("{head_s}\n… [{hidden} octets masqués] …\n{tail_s}")
+}
+
 fn wire_messages(
     messages: &[crate::agent::history::ChatMessage],
 ) -> Vec<crate::agent::history::ChatMessage> {
@@ -396,14 +418,17 @@ pub async fn run_turn_budgeted(
                 tools::execute_boxed(&call.function.name, &call.function.arguments).await
             };
             let _ = ui.send(UiEvent::ToolResult(result.clone()));
+            // Résume les sorties volumineuses avant de les stocker dans le
+            // contexte (le modèle n'a pas besoin de 50 Ko de logs).
+            let stored = cap_output(&result);
             let tool_msg = if options.tools_mode == ToolsMode::Prompt {
                 // Pas de rôle `tool` sans `tool_calls` : on répond en `user`.
                 ChatMessage::user(format!(
                     "Résultat de l'outil `{}` :\n{}",
-                    call.function.name, result
+                    call.function.name, stored
                 ))
             } else {
-                ChatMessage::tool_result(call.id.clone(), result)
+                ChatMessage::tool_result(call.id.clone(), stored)
             };
             messages.push(tool_msg);
             // Ne jamais relancer le modèle ou un autre outil après un arrêt,
@@ -483,6 +508,16 @@ pub async fn run_turn_budgeted(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cap_output_truncates_large_outputs() {
+        let big = "x".repeat(10_000);
+        let capped = cap_output(&big);
+        assert!(capped.len() < big.len());
+        assert!(capped.contains("masqués"));
+        // Petit output inchangé.
+        assert_eq!(cap_output("ok"), "ok");
+    }
 
     #[test]
     fn wire_copy_caps_diffs_but_the_conversation_keeps_them() {

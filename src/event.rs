@@ -53,6 +53,13 @@ pub enum UiEvent {
     FreeModels(Vec<crate::models::ModelEntry>),
     /// Le bot Telegram a demandé à s'éteindre (/shutdown).
     TelegramShutdown,
+    /// Usage réel renvoyé par le provider (OpenRouter) : tokens + cache + coût.
+    Usage {
+        input: u64,
+        output: u64,
+        cached: u64,
+        cost: f64,
+    },
     /// Un débat 0box s'est terminé (ou a été interrompu par `/stop`).
     /// La TUI s'en sert pour remettre `streaming` à `false` : sans ça, `/stop`
     /// restait armé après la fin du débat et le message final mentait.
