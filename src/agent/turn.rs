@@ -9,6 +9,26 @@ use crate::tools::{self, ToolSpec};
 pub(crate) const MAX_ITERATIONS: usize = 8;
 /// Hard ceiling on tool calls within a single turn.
 pub(crate) const MAX_TOOL_CALLS: usize = 24;
+
+/// Budget d'appels d'outils par tour, surchargeable à chaud via `/maxit`.
+/// 0 = valeur par défaut (constante).
+static MAX_TOOL_CALLS_OVERRIDE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Nombre courant d'appels d'outils max par tour.
+pub fn max_tool_calls() -> usize {
+    let v = MAX_TOOL_CALLS_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+    if v == 0 {
+        MAX_TOOL_CALLS
+    } else {
+        v
+    }
+}
+
+/// Définit le budget d'appels d'outils (0 = réinitialise au défaut).
+pub fn set_max_tool_calls(n: usize) {
+    MAX_TOOL_CALLS_OVERRIDE.store(n, std::sync::atomic::Ordering::Relaxed);
+}
 /// Reprises automatiques après une réponse tronquée (`finish_reason = length`).
 const MAX_CONTINUATIONS: u32 = 4;
 
@@ -119,7 +139,7 @@ pub async fn run_turn(
         options,
         ui,
         MAX_ITERATIONS,
-        MAX_TOOL_CALLS,
+        max_tool_calls(),
     )
     .await
 }

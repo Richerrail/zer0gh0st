@@ -1244,6 +1244,7 @@ fn handle_command(app: &mut App, text: &str, ui_tx: &UnboundedSender<UiEvent>) {
         "/recall" => cmd_recall(&args, ui_tx),
         "/forget" => handle_forget(app, &args),
         "/compact" => cmd_compact(app, ui_tx),
+        "/maxit" => cmd_maxit(app, &args),
         "/resume" => cmd_resume(app, &args),
         "/task" => handle_task(app, &args),
         "/work" => cmd_work(app, ui_tx),
@@ -2073,6 +2074,14 @@ fn handle_picker_key(
                 }
                 picker::Kind::Provider => set_provider(app, &item.id, ui_tx),
                 picker::Kind::Theme => apply_theme(app, &item.id),
+                picker::Kind::Maxit => {
+                    if let Ok(n) = item.id.parse::<usize>() {
+                        crate::agent::turn::set_max_tool_calls(n);
+                        app.messages.push(ChatMessage::notice(format!(
+                            "⚙ maxit = {n} appels d'outils/tour"
+                        )));
+                    }
+                }
                 picker::Kind::Command => {
                     // Une commande finissant par un espace attend un argument :
                     // on l'insère ; les autres s'exécutent.
@@ -2816,6 +2825,38 @@ fn cmd_resume(app: &mut App, args: &[&str]) {
             cands.join(", ")
         ))),
     }
+}
+
+/// `/maxit` : budget d'appels d'outils par tour (menu de configuration).
+fn cmd_maxit(app: &mut App, args: &[&str]) {
+    if let Some(n) = args.first().and_then(|s| s.parse::<usize>().ok()) {
+        let n = n.clamp(1, 128);
+        crate::agent::turn::set_max_tool_calls(n);
+        app.messages.push(ChatMessage::notice(format!(
+            "⚙ maxit = {n} appels d'outils/tour"
+        )));
+        return;
+    }
+    // Menu : valeurs prédéfinies (+ défaut).
+    let presets = [4usize, 8, 12, 16, 24, 32, 48];
+    let items: Vec<picker::Item> = presets
+        .iter()
+        .map(|n| {
+            let cur = crate::agent::turn::max_tool_calls();
+            let note = if *n == cur { "courant" } else { "" };
+            picker::Item {
+                label: n.to_string(),
+                note: note.to_string(),
+                id: n.to_string(),
+                swatches: Vec::new(),
+            }
+        })
+        .collect();
+    app.picker = Some(picker::Picker::new(
+        "Max itérations (appels d'outils/tour)",
+        items,
+        picker::Kind::Maxit,
+    ));
 }
 
 fn cmd_compact(app: &mut App, ui_tx: &UnboundedSender<UiEvent>) {

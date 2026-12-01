@@ -29,6 +29,8 @@ pub enum Kind {
     Command,
     /// Sélecteur de thème de couleurs.
     Theme,
+    /// Sélecteur du budget d'itérations (`/maxit`).
+    Maxit,
 }
 
 #[derive(Debug)]
