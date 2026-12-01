@@ -187,8 +187,28 @@ fn path_is_safe(path: &str) -> bool {
 }
 
 fn path_in_workdir(path: &str, workdir: &str) -> bool {
-    let p = path.replace('\\', "/");
-    let w = workdir.replace('\\', "/");
+    // Normalise: '\' -> '/', retire le préfixe verbatim '\\?\' de Windows,
+    // et compare sans casse sur Windows (FS insensible à la casse).
+    fn norm(s: &str) -> String {
+        let mut x = s.replace('\\', "/");
+        if let Some(rest) = x.strip_prefix("//?/") {
+            x = rest.to_string();
+        }
+        if cfg!(windows) {
+            x = x.to_lowercase();
+        }
+        x.trim_end_matches('/').to_string()
+    }
+    // Canonicalise quand possible (résout les chemins courts 8.3, '..', etc.).
+    let canon = |s: &str| {
+        std::fs::canonicalize(s)
+            .ok()
+            .map(|p| norm(&p.to_string_lossy()))
+    };
+    let (p, w) = match (canon(path), canon(workdir)) {
+        (Some(cp), Some(cw)) => (cp, cw),
+        _ => (norm(path), norm(workdir)),
+    };
     p == w || p.starts_with(&format!("{w}/"))
 }
 
