@@ -187,8 +187,6 @@ fn path_is_safe(path: &str) -> bool {
 }
 
 fn path_in_workdir(path: &str, workdir: &str) -> bool {
-    // Normalise: '\' -> '/', retire le préfixe verbatim '\\?\' de Windows,
-    // et compare sans casse sur Windows (FS insensible à la casse).
     fn norm(s: &str) -> String {
         let mut x = s.replace('\\', "/");
         if let Some(rest) = x.strip_prefix("//?/") {
@@ -199,17 +197,25 @@ fn path_in_workdir(path: &str, workdir: &str) -> bool {
         }
         x.trim_end_matches('/').to_string()
     }
-    // Canonicalise quand possible (résout les chemins courts 8.3, '..', etc.).
     let canon = |s: &str| {
         std::fs::canonicalize(s)
             .ok()
             .map(|p| norm(&p.to_string_lossy()))
     };
-    let (p, w) = match (canon(path), canon(workdir)) {
-        (Some(cp), Some(cw)) => (cp, cw),
-        _ => (norm(path), norm(workdir)),
-    };
-    p == w || p.starts_with(&format!("{w}/"))
+    let w = canon(workdir).unwrap_or_else(|| norm(workdir));
+    // Teste le chemin ET son répertoire parent (résolus) : couvre le fichier
+    // dans le workdir comme le workdir lui-même, malgré 8.3 / casse Windows.
+    let parent = std::path::Path::new(path)
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string());
+    for s in [path.to_string(), parent] {
+        let c = canon(&s).unwrap_or_else(|| norm(&s));
+        if c == w || c.starts_with(&format!("{w}/")) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Gate déterministe : provenance → allowlist → denylist → défaut Ask.
