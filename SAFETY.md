@@ -148,3 +148,43 @@ Les recommandations du §6 (VM/conteneur, pas de session authentifiée) restent 
 Honnêteté : la passerelle est un binaire de ~450 lignes avec liste blanche de chemins,
 rate-limit, refus des redirections et journal sans clés — mais elle n'a pas été auditée
 indépendamment. Elle réduit la surface d'attaque, elle ne prétend pas la fermer.
+
+## Code Mode (sans sandbox) — surface nulle + médiation déterministe
+
+Le mode `code_mode` (outil exposé à l'agent) exécute du **JavaScript** dans un
+interpréteur **in-process** (Boa, pur Rust — pas de binaire natif, pas de
+runtime wasm externe, portable Linux/macOS/Windows). Il ne remplace pas
+`code_exec` : il offre une voie **médiée, refus-par-défaut** pour l'orchestration.
+
+**Invariant** : le code généré n'a **pas** de surface directe sur le système.
+Pas de `require`, `import`, `eval`, `Function`, `process`, `fetch`, ni I/O
+globale. Seul l'objet `caps` est exposé (`caps.fs.read/list/write/delete`,
+`caps.http.get/post`, `caps.sleep`, `caps.zer0gh0st.list_tools`).
+
+**Médiation par appel de capacité** (déterministe, hors LLM, hors réseau) :
+1. **Provenance** (taint) : d'où vient la valeur. Les sorties de
+   `fs.read`/`http.get` sont marquées ; une valeur tainted ne peut jamais
+   alimenter un argument sensible (`http.post(data=…)` refusé). Fail-closed :
+   `Unknown` ne passe jamais.
+2. **Approval gate** : allowlist / denylist / **défaut Ask**. Chemins sensibles
+   (`/etc`, `.ssh`, `.aws`, `.env`, `/proc`, `/dev`, remontée `..`) → Deny.
+   Hors workdir → Ask (modal interactif) ou refus (headless).
+4. **Budget** par capacité (appels + octets) : quota, timeout.
+
+Toute décision est **journalisée** (`~/.local/state/zer0gh0st/code_mode/decisions.jsonl`).
+
+**Protégé** : `rm -rf /` (pas de shell/process), exfiltration de secrets
+(provenance + allowlist hôtes), contournement par concaténation (décision sur
+args résolus), `Function('return this')`, boucle infinie (budget), prompt
+injection web (Capability(external) refusé sur args sensibles).
+
+**Non protégé (assumé)** : abus d'une capacité autorisée (visible + approuvé),
+bug d'un handler (à auditer), canaux auxiliaires (timing/taille),
+compromission de l'interpréteur. `fs.delete` existe mais reste médiée (Ask,
+WORKDIR uniquement) — pas de suppression brute.
+
+> Honnêteté : ce n'est **pas** un bac à sable. Le code généré n'a pas de
+> surface directe sur le système, et toute action passe par une médiation
+> déterministe, inspectable, refus-par-défaut. Le taint v0.1 est par identité
+  de chaîne (grossier) ; un vrai taint par valeur dans l'interpréteur reste
+  à renforcer.

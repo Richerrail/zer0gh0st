@@ -48,6 +48,9 @@ impl Pending {
 
 static UI_ATTACHED: AtomicBool = AtomicBool::new(false);
 static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
+/// Canal UI global (pour notifier un modal depuis un thread de calcul).
+static UI_TX: Mutex<Option<tokio::sync::mpsc::UnboundedSender<crate::event::UiEvent>>> =
+    Mutex::new(None);
 
 /// Sérialise les tests qui touchent l'état global (uniquement en `cfg(test)`).
 #[cfg(test)]
@@ -61,6 +64,22 @@ pub fn attach_ui() {
     UI_ATTACHED.store(true, Ordering::SeqCst);
 }
 
+/// Idem, avec le canal UI (permet à un thread de calcul de notifier le modal).
+pub fn attach_ui_with(tx: tokio::sync::mpsc::UnboundedSender<crate::event::UiEvent>) {
+    UI_ATTACHED.store(true, Ordering::SeqCst);
+    *UI_TX.lock().unwrap() = Some(tx);
+}
+
+/// Notifie la TUI d'une demande de confirmation (depuis n'importe quel thread).
+pub fn notify(tool: &str, args: &str, risk: RiskLevel) {
+    if let Some(tx) = UI_TX.lock().unwrap().as_ref() {
+        let _ = tx.send(crate::event::UiEvent::ConfirmRequest {
+            tool: tool.to_string(),
+            args: args.to_string(),
+            risk,
+        });
+    }
+}
 /// À l'arrêt de la TUI : plus de confirmation interactive.
 pub fn detach_ui() {
     UI_ATTACHED.store(false, Ordering::SeqCst);
