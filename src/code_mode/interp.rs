@@ -382,7 +382,11 @@ mod tests {
     fn read_inside_workdir_works() {
         let d = wd();
         std::fs::write(format!("{d}/a.txt"), "hello").unwrap();
-        let out = run(&format!("caps.fs.read('{d}/a.txt')"), &d).unwrap();
+        let out = run(
+            &format!("caps.fs.read('{}/a.txt')", d.replace('\\', "/")),
+            &d,
+        )
+        .unwrap();
         assert_eq!(out, "hello");
     }
 
