@@ -355,6 +355,8 @@ pub async fn run(
     });
 
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiEvent>();
+    // Canal UI pour les confirmations (modal) depuis les threads de calcul.
+    crate::confirm::attach_ui_with(ui_tx.clone());
 
     let ctx_override = config::load_global().context_window;
     let ctx_win = ctx_override

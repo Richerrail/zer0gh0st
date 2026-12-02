@@ -13,6 +13,7 @@ pub mod budget;
 pub mod cancel;
 pub mod cli;
 pub mod clipboard;
+pub mod code_mode;
 pub mod commands;
 pub mod config;
 pub mod confirm;
