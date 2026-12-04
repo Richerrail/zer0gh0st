@@ -443,6 +443,9 @@ pub struct Gpu {
 }
 
 /// Cartes DRM présentes (Linux). Ailleurs : liste vide (pas d'API portable).
+// 0ass : repli portable (corps d'origine, inchangé) — utilisé si le chemin
+// assembleur n'est pas pris (autre architecture, build portable).
+#[cfg(not(target_arch = "x86_64"))]
 pub fn gpus() -> Vec<Gpu> {
     #[cfg(target_os = "linux")]
     {
@@ -473,6 +476,27 @@ pub fn gpus() -> Vec<Gpu> {
     {
         Vec::new()
     }
+}
+
+// 0ass : implémentation assembleur (x86_64), générée et mesurée.
+#[cfg(target_arch = "x86_64")]
+#[allow(improper_ctypes_definitions)]
+#[unsafe(naked)]
+extern "C" fn gpus_0ass_asm() -> Vec<Gpu> {
+    core::arch::naked_asm!(
+        "	movq	%rcx, %rax",
+        "	movq	$0, (%rcx)",
+        "	movq	$8, 8(%rcx)",
+        "	movq	$0, 16(%rcx)",
+        "	retq",
+        options(att_syntax),
+    );
+}
+
+// 0ass : wrapper — signature publique inchangée, le reste du programme compile.
+#[cfg(target_arch = "x86_64")]
+pub fn gpus() -> Vec<Gpu> {
+    gpus_0ass_asm()
 }
 
 /// Extrait vendeur / id PCI / pilote d'un `uevent` de carte DRM.

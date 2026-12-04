@@ -8,6 +8,9 @@
 
 /// Plus grande longueur d'octets `<= max` qui tombe sur une frontière de
 /// caractère. Ne panique jamais (au pire, renvoie `0`).
+// 0ass : repli portable (corps d'origine, inchangé) — utilisé si le chemin
+// assembleur n'est pas pris (autre architecture, build portable).
+#[cfg(not(target_arch = "x86_64"))]
 pub fn floor_char_boundary(s: &str, max: usize) -> usize {
     if max >= s.len() {
         return s.len();
@@ -18,6 +21,43 @@ pub fn floor_char_boundary(s: &str, max: usize) -> usize {
         i -= 1;
     }
     i
+}
+
+// 0ass : implémentation assembleur (x86_64), générée et mesurée.
+#[cfg(target_arch = "x86_64")]
+#[allow(improper_ctypes_definitions)]
+#[unsafe(naked)]
+extern "C" fn floor_char_boundary_0ass_asm(s: &str, max: usize) -> usize {
+    core::arch::naked_asm!(
+        "	movq	8(%rcx), %rax",
+        "	cmpq	%rax, %rdx",
+        "	jae	_0ass_floor_char_boundary_0ass_asm_BB0_7",
+        "	testq	%rdx, %rdx",
+        "	je	_0ass_floor_char_boundary_0ass_asm_BB0_2",
+        "	movq	(%rcx), %rcx",
+        "	xorl	%eax, %eax",
+        "	.p2align	4",
+        "_0ass_floor_char_boundary_0ass_asm_BB0_4:",
+        "	cmpb	$-65, (%rcx,%rdx)",
+        "	jg	_0ass_floor_char_boundary_0ass_asm_BB0_5",
+        "	decq	%rdx",
+        "	jne	_0ass_floor_char_boundary_0ass_asm_BB0_4",
+        "_0ass_floor_char_boundary_0ass_asm_BB0_7:",
+        "	retq",
+        "_0ass_floor_char_boundary_0ass_asm_BB0_2:",
+        "	xorl	%eax, %eax",
+        "	retq",
+        "_0ass_floor_char_boundary_0ass_asm_BB0_5:",
+        "	movq	%rdx, %rax",
+        "	retq",
+        options(att_syntax),
+    );
+}
+
+// 0ass : wrapper — signature publique inchangée, le reste du programme compile.
+#[cfg(target_arch = "x86_64")]
+pub fn floor_char_boundary(s: &str, max: usize) -> usize {
+    floor_char_boundary_0ass_asm(s, max)
 }
 
 /// Tronque `s` à au plus `max` octets sans casser un caractère.

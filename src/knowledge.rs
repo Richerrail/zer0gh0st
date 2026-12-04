@@ -762,6 +762,9 @@ fn search_blocking(
     (hits, degraded)
 }
 
+// 0ass : repli portable (corps d'origine, inchangé) — utilisé si le chemin
+// assembleur n'est pas pris (autre architecture, build portable).
+#[cfg(not(target_arch = "x86_64"))]
 fn cosine(a: &[f32], b: &[f32]) -> f32 {
     let mut dot = 0.0;
     let mut na = 0.0;
@@ -776,6 +779,116 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
     } else {
         dot / (na.sqrt() * nb.sqrt())
     }
+}
+
+// 0ass : implémentation assembleur (x86_64), générée et mesurée.
+#[cfg(target_arch = "x86_64")]
+#[allow(improper_ctypes_definitions)]
+#[unsafe(naked)]
+extern "C" fn cosine_0ass_asm(a: &[f32], b: &[f32]) -> f32 {
+    core::arch::naked_asm!(
+        "	subq	$56, %rsp",
+        "	movaps	%xmm8, 32(%rsp)",
+        "	movaps	%xmm7, 16(%rsp)",
+        "	movaps	%xmm6, (%rsp)",
+        "	movq	8(%rcx), %rax",
+        "	movq	8(%rdx), %r8",
+        "	cmpq	%r8, %rax",
+        "	cmovbq	%rax, %r8",
+        "	testq	%r8, %r8",
+        "	je	_0ass_cosine_0ass_asm_BB0_1",
+        "	movq	(%rcx), %rax",
+        "	movq	(%rdx), %rcx",
+        "	cmpq	$1, %r8",
+        "	jne	_0ass_cosine_0ass_asm_BB0_4",
+        "	xorps	%xmm1, %xmm1",
+        "	xorl	%edx, %edx",
+        "	xorps	%xmm2, %xmm2",
+        "	xorps	%xmm3, %xmm3",
+        "	jmp	_0ass_cosine_0ass_asm_BB0_7",
+        "_0ass_cosine_0ass_asm_BB0_1:",
+        "	xorps	%xmm0, %xmm0",
+        "	jmp	_0ass_cosine_0ass_asm_BB0_11",
+        "_0ass_cosine_0ass_asm_BB0_4:",
+        "	movq	%r8, %r9",
+        "	andq	$-2, %r9",
+        "	xorps	%xmm1, %xmm1",
+        "	xorl	%edx, %edx",
+        "	xorps	%xmm2, %xmm2",
+        "	xorps	%xmm3, %xmm3",
+        "	.p2align	4",
+        "_0ass_cosine_0ass_asm_BB0_5:",
+        "	movss	(%rax,%rdx,4), %xmm0",
+        "	movaps	%xmm2, %xmm4",
+        "	movss	4(%rax,%rdx,4), %xmm2",
+        "	movss	(%rcx,%rdx,4), %xmm5",
+        "	movaps	%xmm3, %xmm6",
+        "	movss	4(%rcx,%rdx,4), %xmm3",
+        "	movaps	%xmm0, %xmm7",
+        "	mulss	%xmm5, %xmm7",
+        "	movaps	%xmm1, %xmm8",
+        "	addss	%xmm7, %xmm8",
+        "	mulss	%xmm0, %xmm0",
+        "	addss	%xmm0, %xmm4",
+        "	mulss	%xmm5, %xmm5",
+        "	addss	%xmm5, %xmm6",
+        "	addq	$2, %rdx",
+        "	movaps	%xmm2, %xmm1",
+        "	mulss	%xmm3, %xmm1",
+        "	addss	%xmm8, %xmm1",
+        "	mulss	%xmm2, %xmm2",
+        "	addss	%xmm4, %xmm2",
+        "	mulss	%xmm3, %xmm3",
+        "	addss	%xmm6, %xmm3",
+        "	cmpq	%rdx, %r9",
+        "	jne	_0ass_cosine_0ass_asm_BB0_5",
+        "	testb	$1, %r8b",
+        "	je	_0ass_cosine_0ass_asm_BB0_8",
+        "_0ass_cosine_0ass_asm_BB0_7:",
+        "	movaps	%xmm3, %xmm0",
+        "	movaps	%xmm2, %xmm4",
+        "	movaps	%xmm1, %xmm5",
+        "	movss	(%rax,%rdx,4), %xmm2",
+        "	movss	(%rcx,%rdx,4), %xmm3",
+        "	movaps	%xmm2, %xmm1",
+        "	mulss	%xmm3, %xmm1",
+        "	addss	%xmm5, %xmm1",
+        "	mulss	%xmm2, %xmm2",
+        "	addss	%xmm4, %xmm2",
+        "	mulss	%xmm3, %xmm3",
+        "	addss	%xmm0, %xmm3",
+        "_0ass_cosine_0ass_asm_BB0_8:",
+        "	xorps	%xmm0, %xmm0",
+        "	ucomiss	%xmm0, %xmm2",
+        "	jne	_0ass_cosine_0ass_asm_BB0_9",
+        "	jnp	_0ass_cosine_0ass_asm_BB0_11",
+        "_0ass_cosine_0ass_asm_BB0_9:",
+        "	xorps	%xmm4, %xmm4",
+        "	ucomiss	%xmm4, %xmm3",
+        "	jne	_0ass_cosine_0ass_asm_BB0_10",
+        "	jnp	_0ass_cosine_0ass_asm_BB0_11",
+        "_0ass_cosine_0ass_asm_BB0_10:",
+        "	xorps	%xmm0, %xmm0",
+        "	sqrtss	%xmm2, %xmm0",
+        "	xorps	%xmm2, %xmm2",
+        "	sqrtss	%xmm3, %xmm2",
+        "	mulss	%xmm0, %xmm2",
+        "	divss	%xmm2, %xmm1",
+        "	movaps	%xmm1, %xmm0",
+        "_0ass_cosine_0ass_asm_BB0_11:",
+        "	movaps	(%rsp), %xmm6",
+        "	movaps	16(%rsp), %xmm7",
+        "	movaps	32(%rsp), %xmm8",
+        "	addq	$56, %rsp",
+        "	retq",
+        options(att_syntax),
+    );
+}
+
+// 0ass : wrapper — signature publique inchangée, le reste du programme compile.
+#[cfg(target_arch = "x86_64")]
+fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    cosine_0ass_asm(a, b)
 }
 
 // ------------------------------------------------------------------- ingestion

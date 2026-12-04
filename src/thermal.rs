@@ -26,6 +26,9 @@ pub enum Guard {
 }
 
 /// Lit la température maximale connue (en °C), si disponible.
+// 0ass : repli portable (corps d'origine, inchangé) — utilisé si le chemin
+// assembleur n'est pas pris (autre architecture, build portable).
+#[cfg(not(target_arch = "x86_64"))]
 pub fn max_celsius() -> Option<f32> {
     #[cfg(target_os = "linux")]
     {
@@ -57,6 +60,24 @@ pub fn max_celsius() -> Option<f32> {
     {
         None
     }
+}
+
+// 0ass : implémentation assembleur (x86_64), générée et mesurée.
+#[cfg(target_arch = "x86_64")]
+#[allow(improper_ctypes_definitions)]
+#[unsafe(naked)]
+extern "C" fn max_celsius_0ass_asm() -> Option<f32> {
+    core::arch::naked_asm!(
+        "	xorl	%eax, %eax",
+        "	retq",
+        options(att_syntax),
+    );
+}
+
+// 0ass : wrapper — signature publique inchangée, le reste du programme compile.
+#[cfg(target_arch = "x86_64")]
+pub fn max_celsius() -> Option<f32> {
+    max_celsius_0ass_asm()
 }
 
 /// Millidegrés → °C, avec filtre de plausibilité (ignore 0 et les valeurs
