@@ -53,11 +53,8 @@ fn rewrite(entries: &[MemoryEntry]) -> Result<()> {
         out.push('\n');
     }
     std::fs::write(&p, out)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
-    }
+    // La memoire contient des faits durables : lisible par le proprietaire.
+    crate::platform::restrict_permissions(&p, false)?;
     Ok(())
 }
 

@@ -33,6 +33,15 @@ struct Mediator {
 
 static MEDIATOR: Mutex<Option<Mediator>> = Mutex::new(None);
 
+/// Prend le mediateur global, meme si un thread precedent a panique sous
+/// le verrou. Un mediateur empoisonne ne doit pas rendre le mode code
+/// inutilisable pour le reste du processus.
+fn mediator() -> std::sync::MutexGuard<'static, Option<Mediator>> {
+    MEDIATOR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Sérialise les exécutions (le médiateur est global, mono-run).
 static RUN_LOCK: Mutex<()> = Mutex::new(());
 
@@ -61,7 +70,7 @@ fn risk_for(cap: CapabilityId) -> crate::tui::risk::RiskLevel {
 /// Résout une capacité : provenance (Model en Phase 1) → approval → budget.
 /// Retourne Ok(()) si l'appel est autorisé, Err(js) sinon.
 fn mediate(cap: CapabilityId, name: &str, value: String) -> JsResult<()> {
-    let mut g = MEDIATOR.lock().unwrap();
+    let mut g = mediator();
     let m = g
         .as_mut()
         .ok_or_else(|| js_err("médiateur non initialisé"))?;
@@ -113,7 +122,7 @@ fn throw(msg: impl Into<String>) -> JsResult<JsValue> {
 
 /// Marque une valeur comme issue d'une capacité (taint par identité).
 fn mark_tainted(value: &str) {
-    if let Some(m) = MEDIATOR.lock().unwrap().as_mut() {
+    if let Some(m) = mediator().as_mut() {
         m.tainted.insert(value.to_string());
     }
 }
@@ -335,7 +344,7 @@ pub fn run(script: &str, workdir: &str) -> Result<String, String> {
     insert_caps(&mut engine).map_err(|e| format!("init caps: {e}"))?;
 
     {
-        let mut g = MEDIATOR.lock().unwrap();
+        let mut g = mediator();
         *g = Some(Mediator {
             gate: ApprovalGate::new(workdir),
             budgets: HashMap::new(),
@@ -346,7 +355,7 @@ pub fn run(script: &str, workdir: &str) -> Result<String, String> {
 
     let result = engine.eval(Source::from_bytes(script));
     // Nettoie le médiateur.
-    *MEDIATOR.lock().unwrap() = None;
+    *mediator() = None;
 
     match result {
         Ok(v) => Ok(v

@@ -3,8 +3,79 @@
 //! Linux reste la cible principale ; macOS et Windows passent par des replis
 //! (shell, presse-papier, ouverture de fichiers, enregistreur micro).
 
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+
+/// Restreint un fichier ou un dossier a son proprietaire.
+///
+/// Unix : mode `0600` (fichier) ou `0700` (dossier).
+/// Windows : ACL qui retire tout le monde sauf le compte courant.
+///
+/// L'erreur est retournee : un echec de permission ne doit pas passer
+/// inapercu sur un fichier qui contient des secrets.
+pub fn restrict_permissions(path: &Path, is_dir: bool) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if is_dir { 0o700 } else { 0o600 };
+        return std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // 0x08000000 : CREATE_NO_WINDOW, pour ne pas faire clignoter une console.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let user = match std::env::var("USERNAME") {
+            Ok(u) if !u.trim().is_empty() => u,
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "USERNAME absent : impossible de restreindre l'ACL",
+                ))
+            }
+        };
+
+        // `/inheritance:r` : coupe l'heritage. `/grant:r` : seul le compte
+        // courant garde l'acces complet. On ne promeut pas Administrateurs :
+        // ce compte peut de toute facon prendre la main.
+        let acl = if is_dir {
+            format!("{user}:(OI)(CI)F")
+        } else {
+            format!("{user}:F")
+        };
+
+        let out = Command::new("icacls")
+            .arg(path.as_os_str())
+            .arg("/inheritance:r")
+            .arg("/grant:r")
+            .arg(&acl)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()?;
+
+        if !out.status.success() {
+            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(std::io::Error::other(format!(
+                "icacls a echoue pour {}: {}",
+                path.display(),
+                if msg.is_empty() {
+                    "sans message".to_string()
+                } else {
+                    msg
+                }
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, is_dir);
+        Ok(())
+    }
+}
 
 /// `true` si `cmd` est trouvé dans le PATH (gère `.exe`/`.cmd` sur Windows).
 pub fn has(cmd: &str) -> bool {

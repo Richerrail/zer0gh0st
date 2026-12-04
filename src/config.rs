@@ -775,12 +775,9 @@ fn write_toml<T: Serialize>(p: &Path, v: &T) -> Result<()> {
         }
     }
     fs::write(p, toml::to_string_pretty(v)?)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // Config may contain API keys: keep it private.
-        let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o600));
-    }
+    // La config peut contenir des cles API : elle doit rester privee.
+    // L'erreur remonte : une permission manquante ne doit pas passer inapercue.
+    crate::platform::restrict_permissions(p, false)?;
     Ok(())
 }
 

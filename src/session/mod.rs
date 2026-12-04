@@ -506,11 +506,8 @@ pub fn create_session(
     let (id, ts) = now_stamp();
     let dir = session_dir_root().join(&id);
     fs::create_dir_all(&dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-    }
+    // Le dossier de session contient le transcript : prive au proprietaire.
+    crate::platform::restrict_permissions(&dir, true)?;
     // Verrou exclusif (brief §9) : un nouveau dossier est toujours libre.
     let lock = try_lock(&dir)
         .ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "session déjà verrouillée"))?;

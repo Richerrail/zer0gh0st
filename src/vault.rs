@@ -167,11 +167,8 @@ pub fn put(key: &str, value: &str) -> Result<()> {
 /// secrets : il ne doit être lisible que par son propriétaire).
 fn write_file(v: &VaultFile) -> Result<()> {
     std::fs::write(path(), serde_json::to_string_pretty(v)?)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path(), std::fs::Permissions::from_mode(0o600));
-    }
+    // Le coffre contient des secrets : lisible par le seul proprietaire.
+    crate::platform::restrict_permissions(&path(), false)?;
     Ok(())
 }
 

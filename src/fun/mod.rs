@@ -1,6 +1,7 @@
 pub mod bintime;
 pub mod cg;
 pub mod file;
+pub mod lib_ext;
 pub mod loader;
 pub mod pong;
 pub mod radio;
