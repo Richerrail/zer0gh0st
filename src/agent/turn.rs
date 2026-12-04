@@ -10,6 +10,26 @@ pub(crate) const MAX_ITERATIONS: usize = 8;
 /// Hard ceiling on tool calls within a single turn.
 pub(crate) const MAX_TOOL_CALLS: usize = 24;
 
+/// Budget d'itérations par tour, surchargeable à chaud via `/maxit`.
+/// 0 = valeur par défaut (constante).
+static MAX_ITERATIONS_OVERRIDE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Nombre courant d'itérations max par tour.
+pub fn max_iterations() -> usize {
+    let v = MAX_ITERATIONS_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+    if v == 0 {
+        MAX_ITERATIONS
+    } else {
+        v
+    }
+}
+
+/// Définit le budget d'itérations (0 = réinitialise au défaut).
+pub fn set_max_iterations(n: usize) {
+    MAX_ITERATIONS_OVERRIDE.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Budget d'appels d'outils par tour, surchargeable à chaud via `/maxit`.
 /// 0 = valeur par défaut (constante).
 static MAX_TOOL_CALLS_OVERRIDE: std::sync::atomic::AtomicUsize =
@@ -138,7 +158,7 @@ pub async fn run_turn(
         tools,
         options,
         ui,
-        MAX_ITERATIONS,
+        max_iterations(),
         max_tool_calls(),
     )
     .await
@@ -528,6 +548,18 @@ pub async fn run_turn_budgeted(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn max_iterations_override_is_used_and_resettable() {
+        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        set_max_iterations(0);
+        assert_eq!(max_iterations(), MAX_ITERATIONS);
+        set_max_iterations(17);
+        assert_eq!(max_iterations(), 17);
+        set_max_iterations(0);
+        assert_eq!(max_iterations(), MAX_ITERATIONS);
+    }
 
     #[test]
     fn cap_output_truncates_large_outputs() {

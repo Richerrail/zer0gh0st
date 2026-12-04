@@ -208,6 +208,10 @@ pub struct App {
     pub live_turn_cost: f64,
     /// Estimation des tokens d'entrée au début du tour.
     pub turn_input_tokens: u64,
+    /// Génération de l'historique, incrémentée à chaque remplacement complet.
+    pub history_epoch: u64,
+    /// Génération au début du tour en cours, pour ignorer un TurnComplete périmé.
+    pub turn_epoch: u64,
     /// Estimation des tokens des schémas d'outils (ajoutée à l'input).
     pub tools_tokens: usize,
     /// Focus clavier sur la sidebar (Tab) + index du panneau sélectionné.
@@ -457,6 +461,8 @@ pub async fn run(
         session_cost: 0.0,
         live_turn_cost: 0.0,
         turn_input_tokens: 0,
+        history_epoch: 0,
+        turn_epoch: 0,
         tools_tokens: 0,
         focus_sidebar: false,
         sidebar_sel: 0,
@@ -932,6 +938,7 @@ fn start_turn(app: &mut App, text: String, ui_tx: &UnboundedSender<UiEvent>) {
     app.auto_scroll = true;
     app.turn_input_tokens = estimate_tokens(app) as u64;
     app.live_turn_cost = 0.0;
+    app.turn_epoch = app.history_epoch;
 
     let tools: Vec<ToolSpec> = app
         .all_tools
@@ -1062,8 +1069,8 @@ fn start_turn(app: &mut App, text: String, ui_tx: &UnboundedSender<UiEvent>) {
             tools,
             options,
             ui,
-            crate::agent::turn::MAX_ITERATIONS,
-            crate::agent::turn::MAX_TOOL_CALLS,
+            crate::agent::turn::max_iterations(),
+            crate::agent::turn::max_tool_calls(),
         )
         .await;
     });
@@ -1198,6 +1205,7 @@ fn handle_command(app: &mut App, text: &str, ui_tx: &UnboundedSender<UiEvent>) {
             app.display_mark = 0;
             app.streaming_text.clear();
             reset_message_views(app);
+            app.history_epoch = app.history_epoch.wrapping_add(1);
         }
         "/yolo" => {
             let on = match args.first().copied() {
@@ -1223,6 +1231,7 @@ fn handle_command(app: &mut App, text: &str, ui_tx: &UnboundedSender<UiEvent>) {
             app.display_mark = 0;
             app.streaming_text.clear();
             reset_message_views(app);
+            app.history_epoch = app.history_epoch.wrapping_add(1);
             let _ = crate::convo::clear();
             app.messages
                 .push(ChatMessage::notice("🗂️ nouvelle conversation"));
@@ -2113,9 +2122,9 @@ fn handle_picker_key(
                 picker::Kind::Theme => apply_theme(app, &item.id),
                 picker::Kind::Maxit => {
                     if let Ok(n) = item.id.parse::<usize>() {
-                        crate::agent::turn::set_max_tool_calls(n);
+                        crate::agent::turn::set_max_iterations(n);
                         app.messages.push(ChatMessage::notice(format!(
-                            "⚙ maxit = {n} appels d'outils/tour"
+                            "⚙ maxit = {n} itérations/tour"
                         )));
                     }
                 }
@@ -2849,6 +2858,7 @@ fn cmd_resume(app: &mut App, args: &[&str]) {
                 app.display_mark = app.messages.len();
                 app.auto_scroll = true;
                 reset_message_views(app);
+                app.history_epoch = app.history_epoch.wrapping_add(1);
                 let reason = if r.truncated {
                     "⚠ session non terminée proprement"
                 } else {
@@ -2874,13 +2884,13 @@ fn cmd_resume(app: &mut App, args: &[&str]) {
     }
 }
 
-/// `/maxit` : budget d'appels d'outils par tour (menu de configuration).
+/// `/maxit` : nombre maximum d'itérations par tour (menu de configuration).
 fn cmd_maxit(app: &mut App, args: &[&str]) {
     if let Some(n) = args.first().and_then(|s| s.parse::<usize>().ok()) {
         let n = n.clamp(1, 128);
-        crate::agent::turn::set_max_tool_calls(n);
+        crate::agent::turn::set_max_iterations(n);
         app.messages.push(ChatMessage::notice(format!(
-            "⚙ maxit = {n} appels d'outils/tour"
+            "⚙ maxit = {n} itérations/tour"
         )));
         return;
     }
@@ -2889,7 +2899,7 @@ fn cmd_maxit(app: &mut App, args: &[&str]) {
     let items: Vec<picker::Item> = presets
         .iter()
         .map(|n| {
-            let cur = crate::agent::turn::max_tool_calls();
+            let cur = crate::agent::turn::max_iterations();
             let note = if *n == cur { "courant" } else { "" };
             picker::Item {
                 label: n.to_string(),
@@ -2900,7 +2910,7 @@ fn cmd_maxit(app: &mut App, args: &[&str]) {
         })
         .collect();
     app.picker = Some(picker::Picker::new(
-        "Max itérations (appels d'outils/tour)",
+        "Max itérations par tour",
         items,
         picker::Kind::Maxit,
     ));
@@ -4465,6 +4475,7 @@ fn load_chat_session(app: &mut App, path: &std::path::Path) {
     app.messages = loaded;
     app.display_mark = app.messages.len();
     reset_message_views(app);
+    app.history_epoch = app.history_epoch.wrapping_add(1);
     app.scroll = 0;
     app.auto_scroll = true;
     let name = path
@@ -5527,12 +5538,16 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
             let assistant_text = std::mem::take(&mut app.session_assistant_buf);
             persist_message(app, "assistant", &assistant_text);
             let base = app.conversation.len();
-            app.messages.truncate(app.display_mark);
+            let compacted_during_turn = app.history_epoch != app.turn_epoch;
+            if !compacted_during_turn {
+                app.messages.truncate(app.display_mark);
+            }
             for m in full.iter().skip(base) {
                 app.messages.push(m.clone());
                 let _ = crate::convo::append(m);
             }
             app.conversation = full;
+            app.turn_epoch = app.history_epoch;
             // Log d'usage : réel si le provider l'a fourni (UiEvent::Usage),
             // sinon estimation (fallback) — une seule fois par tour.
             if !app.usage_logged_turn {
@@ -5583,6 +5598,7 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
                 ChatMessage::notice(format!("📝 historique compacté → {n} message(s)")),
             );
             reset_message_views(app);
+            app.history_epoch = app.history_epoch.wrapping_add(1);
             app.display_mark = app.messages.len();
             app.auto_scroll = true;
         }
@@ -7938,6 +7954,8 @@ mod tests {
             session_cost: 0.0,
             live_turn_cost: 0.0,
             turn_input_tokens: 0,
+            history_epoch: 0,
+            turn_epoch: 0,
             tools_tokens: 0,
             focus_sidebar: false,
             sidebar_sel: 0,
