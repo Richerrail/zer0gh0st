@@ -56,6 +56,23 @@ pub struct Pricing {
     pub completion: Option<String>,
 }
 
+impl Pricing {
+    /// Prix par token : `(prompt, completion)` en USD.
+    ///
+    /// OpenRouter publie ces valeurs par token (`0.000003`), pas par million.
+    pub fn per_token(&self) -> Option<(f64, f64)> {
+        let prompt = self.prompt.as_deref()?.trim().parse::<f64>().ok()?;
+        let completion = self.completion.as_deref()?.trim().parse::<f64>().ok()?;
+        Some((prompt, completion))
+    }
+}
+
+impl ModelEntry {
+    pub fn pricing_per_token(&self) -> Option<(f64, f64)> {
+        self.pricing.as_ref()?.per_token()
+    }
+}
+
 #[derive(Deserialize)]
 struct ModelsResponse {
     #[serde(default)]
@@ -256,5 +273,16 @@ mod tests {
         assert!(!is_free(&m(
             r#"{"id":"y","pricing":{"prompt":"0.1","completion":"0.2"}}"#
         )));
+    }
+
+    #[test]
+    fn pricing_is_parsed_per_token() {
+        let model = m(r#"{"id":"x","pricing":{"prompt":"0.000003","completion":"0.000015"}}"#);
+        assert_eq!(model.pricing_per_token(), Some((0.000003, 0.000015)));
+        assert_eq!(m(r#"{"id":"x"}"#).pricing_per_token(), None);
+        assert_eq!(
+            m(r#"{"id":"x","pricing":{"prompt":"n/a","completion":"1"}}"#).pricing_per_token(),
+            None
+        );
     }
 }

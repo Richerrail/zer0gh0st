@@ -200,6 +200,14 @@ pub struct App {
     pub sidebar_max: u16,
     /// L'usage réel a-t-il été loggé pour ce tour ?
     pub usage_logged_turn: bool,
+    /// Prix du modèle actif : (prompt, completion) en USD/token.
+    pub model_pricing: Option<(f64, f64)>,
+    /// Coût réel cumulé de la session (ou estimé si le provider ne publie rien).
+    pub session_cost: f64,
+    /// Estimation du coût du tour en cours (mise à jour à chaque token).
+    pub live_turn_cost: f64,
+    /// Estimation des tokens d'entrée au début du tour.
+    pub turn_input_tokens: u64,
     /// Estimation des tokens des schémas d'outils (ajoutée à l'input).
     pub tools_tokens: usize,
     /// Focus clavier sur la sidebar (Tab) + index du panneau sélectionné.
@@ -445,6 +453,10 @@ pub async fn run(
         sidebar_scroll: 0,
         sidebar_max: 0,
         usage_logged_turn: false,
+        model_pricing: None,
+        session_cost: 0.0,
+        live_turn_cost: 0.0,
+        turn_input_tokens: 0,
         tools_tokens: 0,
         focus_sidebar: false,
         sidebar_sel: 0,
@@ -918,6 +930,8 @@ fn start_turn(app: &mut App, text: String, ui_tx: &UnboundedSender<UiEvent>) {
     app.streaming_text.clear();
     app.reasoning_text.clear();
     app.auto_scroll = true;
+    app.turn_input_tokens = estimate_tokens(app) as u64;
+    app.live_turn_cost = 0.0;
 
     let tools: Vec<ToolSpec> = app
         .all_tools
@@ -2112,6 +2126,14 @@ fn whale_on_model_change(app: &mut App, before: &str) {
     app.whale = Some(whale::Whale::new());
 }
 
+/// Efface le prix live quand le modèle/provider change : le nouveau prix
+/// arrivera par `UiEvent::ModelPricing`.
+fn reset_live_cost(app: &mut App) {
+    app.model_pricing = None;
+    app.live_turn_cost = 0.0;
+    app.turn_input_tokens = 0;
+}
+
 /// Applique un modèle (refuse les embedders pour le chat).
 fn set_model(app: &mut App, m: &str, ui_tx: &UnboundedSender<UiEvent>) {
     let local_mode = app.provider_id == "local";
@@ -2128,6 +2150,7 @@ fn set_model(app: &mut App, m: &str, ui_tx: &UnboundedSender<UiEvent>) {
     g.model = Some(m.to_string());
     let _ = config::save_global(&g);
     app.model = m.to_string();
+    reset_live_cost(app);
     if local_mode {
         // Un serveur local ne charge qu'un modèle : il faut le redémarrer.
         let wanted = m.to_string();
@@ -2161,6 +2184,7 @@ fn set_provider(app: &mut App, id: &str, ui_tx: &UnboundedSender<UiEvent>) {
             app.api_key = s.api_key.clone();
             let before = app.model.clone();
             app.model = s.model.clone();
+            reset_live_cost(app);
             whale_on_model_change(app, &before);
             app.messages
                 .push(ChatMessage::notice(format!("Provider actif: {}", p.name)));
@@ -2630,6 +2654,7 @@ fn handle_model(app: &mut App, args: &[&str], ui_tx: &UnboundedSender<UiEvent>) 
                 Ok(lines) => {
                     let before = app.model.clone();
                     app.model = m.to_string();
+                    reset_live_cost(app);
                     whale_on_model_change(app, &before);
                     probe_context(app, ui_tx);
                     for line in lines {
@@ -5306,6 +5331,11 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
             if app.session_assistant_buf.len() < 1_200_000 {
                 app.session_assistant_buf.push_str(&t);
             }
+            if let Some((prompt_price, completion_price)) = app.model_pricing {
+                let output_tokens = (app.streaming_text.chars().count() / 4) as f64;
+                app.live_turn_cost =
+                    app.turn_input_tokens as f64 * prompt_price + output_tokens * completion_price;
+            }
         }
         UiEvent::Reasoning(t) => {
             if app.reasoning_text.len() < 400_000 {
@@ -5410,6 +5440,14 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
             app.confirm_mode = true;
             app.focus_panel = false;
         }
+        UiEvent::ModelPricing { prompt, completion } => {
+            app.model_pricing = Some((prompt, completion));
+            if app.streaming {
+                let output_tokens = (app.streaming_text.chars().count() / 4) as f64;
+                app.live_turn_cost =
+                    app.turn_input_tokens as f64 * prompt + output_tokens * completion;
+            }
+        }
         UiEvent::Usage {
             input,
             output,
@@ -5423,8 +5461,11 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
             };
             crate::session::log_usage(&model, input, output, cost);
             app.usage_logged_turn = true;
+            app.session_cost += cost;
+            app.live_turn_cost = 0.0;
             app.messages.push(ChatMessage::notice(format!(
-                "🪙 usage · in {input} · out {output} · cache {cached} · ${cost:.4}"
+                "🪙 usage · in {input} · out {output} · cache {cached} · ${cost:.4} (session ${:.4})",
+                app.session_cost
             )));
         }
         UiEvent::ToolResult(r) => {
@@ -5479,11 +5520,20 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
                 } else {
                     app.active_endpoint.clone()
                 };
-                let input_tokens = estimate_tokens(app) as u64;
+                let input_tokens = app.turn_input_tokens;
                 let output_tokens = (assistant_text.chars().count() / 4) as u64;
-                crate::session::log_usage(&model, input_tokens, output_tokens, 0.0);
+                let cost = app
+                    .model_pricing
+                    .map(|(prompt, completion)| {
+                        input_tokens as f64 * prompt + output_tokens as f64 * completion
+                    })
+                    .unwrap_or(0.0);
+                app.session_cost += cost;
+                crate::session::log_usage(&model, input_tokens, output_tokens, cost);
             }
             app.usage_logged_turn = false;
+            app.live_turn_cost = 0.0;
+            app.turn_input_tokens = 0;
             if crate::cancel::is_cancelled() {
                 app.messages.push(ChatMessage::notice(
                     "⏹ agent interrompu. Les actions déjà effectuées ne sont pas annulées.",
@@ -5766,12 +5816,16 @@ fn draw(f: &mut Frame, app: &mut App) {
                     } else {
                         app.active_endpoint.clone()
                     };
+                    let total_cost = app.session_cost + app.live_turn_cost;
+                    let cost_label = if app.model_pricing.is_some() || app.session_cost > 0.0 {
+                        format!("~${total_cost:.4}")
+                    } else {
+                        "~$--".to_string()
+                    };
+                    let live_tokens = estimate_tokens(app) + app.streaming_text.chars().count() / 4;
                     let side_info = sidebar::SidebarInfo {
                         provider,
-                        provider_usage: format!(
-                            "{} tok · ~$0.00 cette session",
-                            estimate_tokens(app)
-                        ),
+                        provider_usage: format!("{live_tokens} tok · {cost_label} session"),
                         zc_on: app.zc.on,
                         zc_state: app.zc.state.label().to_string(),
                         radio: app.radio.now.clone(),
@@ -7278,12 +7332,13 @@ pub(super) fn probe_context(app: &App, ui_tx: &UnboundedSender<UiEvent>) {
     let ui = ui_tx.clone();
     tokio::spawn(async move {
         if let Ok(list) = models::list(&http_client::HTTP_CLIENT, &provider, key.as_deref()).await {
-            if let Some(c) = list
-                .iter()
-                .find(|m| m.id == model)
-                .and_then(|m| m.context_length)
-            {
-                let _ = ui.send(UiEvent::ContextWindow(c));
+            if let Some(m) = list.iter().find(|m| m.id == model) {
+                if let Some(c) = m.context_length {
+                    let _ = ui.send(UiEvent::ContextWindow(c));
+                }
+                if let Some((prompt, completion)) = m.pricing_per_token() {
+                    let _ = ui.send(UiEvent::ModelPricing { prompt, completion });
+                }
             }
         }
     });
@@ -7832,6 +7887,10 @@ mod tests {
             sidebar_scroll: 0,
             sidebar_max: 0,
             usage_logged_turn: false,
+            model_pricing: None,
+            session_cost: 0.0,
+            live_turn_cost: 0.0,
+            turn_input_tokens: 0,
             tools_tokens: 0,
             focus_sidebar: false,
             sidebar_sel: 0,
@@ -8396,6 +8455,31 @@ mod tests {
         assert_eq!(super::block_at(&ranges, 15), None);
         assert_eq!(super::block_at(&ranges, 22), Some(7));
         assert_eq!(super::block_at(&[], 0), None);
+    }
+
+    #[test]
+    fn live_cost_updates_during_streaming_and_usage() {
+        let mut app = test_app();
+        app.model_pricing = Some((0.000001, 0.000002));
+        app.turn_input_tokens = 1_000;
+        app.streaming = true;
+
+        super::handle_ui(UiEvent::Token("abcd".into()), &mut app);
+        // 1 000 tokens d'entrée + 1 token de sortie estimé.
+        assert!((app.live_turn_cost - 0.001002).abs() < 1e-9);
+
+        super::handle_ui(
+            UiEvent::Usage {
+                input: 1_000,
+                output: 1,
+                cached: 0,
+                cost: 0.0011,
+            },
+            &mut app,
+        );
+        assert!((app.session_cost - 0.0011).abs() < 1e-9);
+        assert_eq!(app.live_turn_cost, 0.0);
+        assert!(app.usage_logged_turn);
     }
 
     #[test]

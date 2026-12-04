@@ -44,6 +44,8 @@ pub enum UiEvent {
     },
     /// Fenêtre de contexte rapportée par le provider (tokens).
     ContextWindow(u64),
+    /// Prix par token du modèle actif (USD), pour l'estimation live.
+    ModelPricing { prompt: f64, completion: f64 },
     /// Liste de modèles reçue : ouvre le sélecteur de modèle.
     ModelList(Vec<crate::models::ModelEntry>),
     /// Liste de modèles demandée par l'assistant de démarrage (ne l'ouvre pas
