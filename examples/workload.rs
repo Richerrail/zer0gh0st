@@ -30,7 +30,7 @@ fn main() {
         let jetons = zer0::knowledge::tokens(black_box(&base));
         black_box(jetons.len());
 
-        buf.push_str("x");
+        buf.push('x');
         zer0::util::truncate_utf8(black_box(&mut buf), 2000);
         black_box(buf.len());
     }
