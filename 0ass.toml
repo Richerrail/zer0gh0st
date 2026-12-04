@@ -17,6 +17,12 @@ command = "target\\release\\examples\\workload.exe"
 warmup = 3
 runs = 20
 
+[capture]
+# Pendant la capture, on lance l'agent réel (instrumenté), pas le workload de
+# mesure. Le build instrumente les deux pour que la mesure finale reste valide.
+build = "cargo build --release --bin zer0 --example workload"
+binary = "target\\release\\zer0.exe"
+
 [verify]
 check = []
 test = []
