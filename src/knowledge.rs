@@ -682,7 +682,7 @@ fn is_stopword(t: &str) -> bool {
 }
 
 #[inline]
-fn flush_token(lower: &String, start: &mut usize, spans: &mut Vec<(usize, usize)>) {
+fn flush_token(lower: &str, start: &mut usize, spans: &mut Vec<(usize, usize)>) {
     let end = lower.len();
     if end - *start >= 3 && !is_stopword(&lower[*start..end]) {
         spans.push((*start, end));
@@ -731,13 +731,13 @@ fn tokenize(raw: &str) -> Tokens {
 fn hash2(raw: &str) -> (u64, u64) {
     let mut a = 0xcbf2_9ce4_8422_2325u64;
     let mut b = 0x9e37_79b9_7f4a_7c15u64;
-    let mut chunks = raw.as_bytes().chunks_exact(8);
-    for c in &mut chunks {
-        let v = u64::from_le_bytes(c.try_into().expect("chunk de 8 octets"));
+    let (chunks, remainder) = raw.as_bytes().as_chunks::<8>();
+    for c in chunks {
+        let v = u64::from_le_bytes(*c);
         a = (a ^ v).wrapping_mul(0x1000_0000_01b3);
         b = (b.rotate_left(27) ^ v).wrapping_mul(0x9e37_79b1_85eb_ca87);
     }
-    for &x in chunks.remainder() {
+    for &x in remainder {
         a = (a ^ x as u64).wrapping_mul(0x1000_0000_01b3);
         b = (b.rotate_left(11) ^ x as u64).wrapping_mul(0x9e37_79b1_85eb_ca87);
     }

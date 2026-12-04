@@ -28,8 +28,9 @@ pub enum Guard {
 /// Durée de validité du cache thermique (une lecture sysfs par seconde).
 const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(1);
 
-static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, Option<f32>)>>> =
-    std::sync::OnceLock::new();
+type ThermalCache = std::sync::Mutex<Option<(std::time::Instant, Option<f32>)>>;
+
+static CACHE: std::sync::OnceLock<ThermalCache> = std::sync::OnceLock::new();
 
 /// Lit la température maximale connue (en °C), avec cache TTL.
 ///
