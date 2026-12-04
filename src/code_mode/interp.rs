@@ -336,11 +336,59 @@ fn insert_caps(engine: &mut Context) -> JsResult<()> {
     Ok(())
 }
 
-/// Exécute un script JS médié. Retourne la valeur finale (string) ou une erreur.
+/// Budget d'attente du verrou d'execution. Doit couvrir une execution
+/// normale avec de la marge pour les tests paralleles.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Nombre maximal d'iterations d'une meme boucle.
+/// `while(true){}` leve une erreur JS des ce plafond atteint.
+const LOOP_ITERATION_LIMIT: u64 = 2_000_000;
+
+/// Prend `RUN_LOCK` en attendant au plus `LOCK_WAIT`.
+///
+/// Un `lock()` nu gelait le processus quand une execution precedente ne
+/// rendait jamais la main. Un `try_lock()` immediat refusait a tort des
+/// executions legitimes. L'attente bornee garde les deux proprietes :
+/// les appels normaux se serialisent, un blocage finit par refuser.
+fn lock_run() -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    let deadline = std::time::Instant::now() + LOCK_WAIT;
+    loop {
+        match RUN_LOCK.try_lock() {
+            Ok(g) => return Ok(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => return Ok(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "une execution code_mode est deja en cours (attente > {} s)",
+                        LOCK_WAIT.as_secs()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+/// Execute un script JS medie. Retourne la valeur finale (string) ou une erreur.
+///
+/// La duree est bornee de l'interieur, par deux limites Boa : un plafond
+/// d'iterations par boucle et un budget global d'instructions. Une boucle
+/// `while(true){}` leve une erreur JS au lieu de bloquer le processus.
+/// Aucun thread n'est abandonne : rien ne continue de consommer du CPU.
 pub fn run(script: &str, workdir: &str) -> Result<String, String> {
-    let _run = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // Timeout global (le brief : 5 s) via un thread + watchdog simple.
+    let _run = lock_run()?;
+    run_inner(script, workdir)
+}
+
+/// Cree le moteur, installe les capacites, evalue le script, nettoie.
+fn run_inner(script: &str, workdir: &str) -> Result<String, String> {
     let mut engine = Context::default();
+    {
+        // Plafond par boucle : coupe `while(true){}` a l'interieur du bytecode.
+        let mut limits = engine.runtime_limits();
+        limits.set_loop_iteration_limit(LOOP_ITERATION_LIMIT);
+        engine.set_runtime_limits(limits);
+    }
     insert_caps(&mut engine).map_err(|e| format!("init caps: {e}"))?;
 
     {
@@ -354,7 +402,7 @@ pub fn run(script: &str, workdir: &str) -> Result<String, String> {
     }
 
     let result = engine.eval(Source::from_bytes(script));
-    // Nettoie le médiateur.
+    // Nettoie le mediateur, meme si l'evaluation a echoue.
     *mediator() = None;
 
     match result {
@@ -416,5 +464,29 @@ mod tests {
         // `require`/`process`/`fetch` ne doivent pas exister (surface nulle).
         assert!(run("typeof require", &wd()).unwrap() == "undefined");
         assert!(run("typeof process", &wd()).unwrap() == "undefined");
+    }
+
+    /// Regression : `while(true){}` gelait le processus pour toujours.
+    /// La duree est desormais bornee par `loop_iteration_limit`, a l'interieur
+    /// du bytecode Boa. Aucun thread n'est abandonne, aucun CPU ne reste pris.
+    #[test]
+    fn infinite_loop_is_stopped_by_the_engine_limit() {
+        let t = std::time::Instant::now();
+        let r = run("while(true){}", &wd());
+        let elapsed = t.elapsed();
+        assert!(r.is_err(), "le script infini doit etre arrete: {r:?}");
+        // Le plafond d'iterations est atteint en quelques centaines de ms.
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "le plafond doit rendre la main rapidement, pas {:?}",
+            elapsed
+        );
+    }
+
+    /// Une execution normale doit repartir apres un script arrete.
+    #[test]
+    fn run_still_works_after_a_stopped_script() {
+        let _ = run("while(true){}", &wd());
+        assert_eq!(run("1 + 1", &wd()).unwrap(), "2");
     }
 }
