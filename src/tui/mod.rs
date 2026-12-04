@@ -1197,12 +1197,14 @@ fn handle_command(app: &mut App, text: &str, ui_tx: &UnboundedSender<UiEvent>) {
             app.conversation.clear();
             app.display_mark = 0;
             app.streaming_text.clear();
+            reset_message_views(app);
         }
         "/new" => {
             app.conversation.clear();
             app.messages.clear();
             app.display_mark = 0;
             app.streaming_text.clear();
+            reset_message_views(app);
             let _ = crate::convo::clear();
             app.messages
                 .push(ChatMessage::notice("🗂️ nouvelle conversation"));
@@ -2827,8 +2829,7 @@ fn cmd_resume(app: &mut App, args: &[&str]) {
                 app.messages = msgs;
                 app.display_mark = app.messages.len();
                 app.auto_scroll = true;
-                app.chat_cache.clear();
-                app.chat_cache_len = usize::MAX;
+                reset_message_views(app);
                 let reason = if r.truncated {
                     "⚠ session non terminée proprement"
                 } else {
@@ -4444,6 +4445,7 @@ fn load_chat_session(app: &mut App, path: &std::path::Path) {
     app.conversation = conv;
     app.messages = loaded;
     app.display_mark = app.messages.len();
+    reset_message_views(app);
     app.scroll = 0;
     app.auto_scroll = true;
     let name = path
@@ -5561,6 +5563,7 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
                 0,
                 ChatMessage::notice(format!("📝 historique compacté → {n} message(s)")),
             );
+            reset_message_views(app);
             app.display_mark = app.messages.len();
             app.auto_scroll = true;
         }
@@ -5876,17 +5879,10 @@ fn draw_confirm_modal(f: &mut Frame, area: Rect, _app: &App) {
     };
     let accent = p.risk.accent();
 
-    // Taille du modal : 70 % de la zone, centré.
-    let w = area.width.saturating_sub(area.width / 4).max(40);
-    let h = 14u16.min(area.height.saturating_sub(4).max(8));
-    let x = area.x + (area.width.saturating_sub(w)) / 2;
-    let y = area.y + (area.height.saturating_sub(h)) / 2;
-    let rect = Rect {
-        x,
-        y,
-        width: w,
-        height: h,
-    };
+    let rect = confirm_modal_rect(area);
+    if rect.width == 0 || rect.height == 0 {
+        return;
+    }
     f.render_widget(ratatui::widgets::Clear, rect);
 
     let block = Block::default()
@@ -5950,12 +5946,35 @@ fn draw_confirm_modal(f: &mut Frame, area: Rect, _app: &App) {
     ]));
 
     let inner = Rect {
-        x: rect.x + 2,
+        x: rect.x + 1,
         y: rect.y + 1,
-        width: rect.width.saturating_sub(4),
+        width: rect.width.saturating_sub(2),
         height: rect.height.saturating_sub(2),
     };
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+/// Rectangle du modal, toujours strictement contenu dans `area`.
+fn confirm_modal_rect(area: Rect) -> Rect {
+    if area.width < 2 || area.height < 2 {
+        return Rect {
+            x: area.x,
+            y: area.y,
+            width: 0,
+            height: 0,
+        };
+    }
+    let desired_w = area.width.saturating_sub(area.width / 4);
+    let max_w = area.width.saturating_sub(2).max(1);
+    let w = desired_w.clamp(1, max_w);
+    let max_h = area.height.saturating_sub(2).max(1);
+    let h = 14u16.min(max_h).max(1);
+    Rect {
+        x: area.x + area.width.saturating_sub(w) / 2,
+        y: area.y + area.height.saturating_sub(h) / 2,
+        width: w,
+        height: h,
+    }
 }
 
 /// Dessine l'overlay `/zer0build`.
@@ -7643,6 +7662,14 @@ fn draw_footer_legacy(f: &mut Frame, area: Rect, app: &mut App) {
     app.btn_vote_down = down;
 }
 
+/// Invalide les vues indexées par position quand l'historique est remplacé.
+fn reset_message_views(app: &mut App) {
+    app.chat_cache.clear();
+    app.chat_cache_len = usize::MAX;
+    app.card_by_msg.clear();
+    app.block_ranges.clear();
+}
+
 #[allow(dead_code)]
 fn estimate_tokens(app: &App) -> usize {
     // Inclut le prompt système + les schémas d'outils (sinon l'input est sous-compté).
@@ -8455,6 +8482,35 @@ mod tests {
         assert_eq!(super::block_at(&ranges, 15), None);
         assert_eq!(super::block_at(&ranges, 22), Some(7));
         assert_eq!(super::block_at(&[], 0), None);
+    }
+
+    #[test]
+    fn confirm_modal_rect_stays_inside_area() {
+        for (w, h) in [(2u16, 2u16), (4, 3), (10, 5), (40, 14), (120, 40)] {
+            let area = Rect::new(5, 7, w, h);
+            let r = super::confirm_modal_rect(area);
+            assert!(r.width <= area.width, "{w}x{h}: {r:?}");
+            assert!(r.height <= area.height, "{w}x{h}: {r:?}");
+            assert!(r.x >= area.x && r.x + r.width <= area.x + area.width);
+            assert!(r.y >= area.y && r.y + r.height <= area.y + area.height);
+            assert!(r.width > 0 && r.height > 0);
+        }
+    }
+
+    #[test]
+    fn reset_message_views_clears_indexed_views() {
+        let mut app = test_app();
+        app.chat_cache.insert((0, 10, 0), Vec::new());
+        app.block_ranges.push((0, 1, 0));
+        app.card_by_msg.insert(
+            0,
+            cards::ToolCard::new("m0", "Lire", "x", risk::RiskLevel::ReadOnly),
+        );
+        super::reset_message_views(&mut app);
+        assert!(app.chat_cache.is_empty());
+        assert!(app.block_ranges.is_empty());
+        assert!(app.card_by_msg.is_empty());
+        assert_eq!(app.chat_cache_len, usize::MAX);
     }
 
     #[test]
