@@ -29,7 +29,7 @@ pub fn html_to_text(html: &str) -> String {
     let mut rest = html;
     let mut skip: Option<&'static str> = None;
     while !rest.is_empty() {
-        if let Some((idx, _)) = rest.char_indices().find(|(_, c)| *c == '<') {
+        if let Some(idx) = rest.find('<') {
             if idx > 0 {
                 if skip.is_none() {
                     push_text(&mut out, &rest[..idx]);
@@ -80,17 +80,38 @@ pub fn html_to_text(html: &str) -> String {
 }
 
 fn push_text(out: &mut String, s: &str) {
-    // Décodage des entités les plus courantes (`&amp;` en dernier pour ne pas
-    // décoder deux fois une entité échappée).
-    let decoded = s
-        .replace("&nbsp;", " ")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&");
-    out.push_str(&decoded);
+    // Décodage en une passe. L'ancienne version enchaînait sept `replace`,
+    // donc sept allocations et sept parcours complets par bloc de texte.
+    const ENTITIES: &[(&str, &str)] = &[
+        ("&nbsp;", " "),
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", "\""),
+        ("&#39;", "'"),
+        ("&apos;", "'"),
+        ("&amp;", "&"),
+    ];
+
+    let mut rest = s;
+    while let Some(idx) = rest.find('&') {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx..];
+        let mut matched = None;
+        for &(entity, replacement) in ENTITIES {
+            if let Some(tail) = after.strip_prefix(entity) {
+                matched = Some((replacement, tail));
+                break;
+            }
+        }
+        if let Some((replacement, tail)) = matched {
+            out.push_str(replacement);
+            rest = tail;
+        } else {
+            out.push('&');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
 }
 
 fn normalize(s: &str) -> String {
@@ -192,5 +213,29 @@ mod tests {
         let s = spec();
         assert_eq!(s.name, "web_read");
         assert_eq!(s.parameters["required"][0], "url");
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_html_to_text() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let html = format!(
+            "<html><body>{}</body></html>",
+            "<p>Texte &amp; balises &lt;ok&gt; avec &quot;guillemets&quot; et &#39;apostrophes&#39;.</p>"
+                .repeat(800)
+        );
+        let iters = 1_000usize;
+        let t = Instant::now();
+        let mut sink = 0usize;
+        for _ in 0..iters {
+            sink += html_to_text(black_box(&html)).len();
+        }
+        eprintln!(
+            "html_to_text: {:?} for {iters} iterations ({} bytes, sink={sink})",
+            t.elapsed(),
+            html.len()
+        );
     }
 }
