@@ -826,24 +826,26 @@ fn sanitize_content(s: &str) -> String {
 /// arbitraire au motif qu'il commence par `<|`.
 fn strip_special_tokens(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut i = 0usize;
-    while i < s.len() {
-        if s[i..].starts_with("<|") {
-            if let Some(rel) = s[i + 2..].find("|>") {
-                let inner = &s[i + 2..i + 2 + rel];
-                let is_token = !inner.is_empty()
-                    && inner.len() <= 40
-                    && inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-                if is_token {
-                    i += 2 + rel + 2;
-                    continue;
-                }
+    let mut rest = s;
+    while let Some(pos) = rest.find("<|") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 2..];
+        if let Some(end) = after.find("|>") {
+            let inner = &after[..end];
+            let is_token = !inner.is_empty()
+                && inner.len() <= 40
+                && inner
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            if is_token {
+                rest = &after[end + 2..];
+                continue;
             }
         }
-        let ch = s[i..].chars().next().expect("frontière UTF-8");
-        out.push(ch);
-        i += ch.len_utf8();
+        out.push_str("<|");
+        rest = after;
     }
+    out.push_str(rest);
     out
 }
 
@@ -946,6 +948,28 @@ mod tests {
         let (clean, calls) = parse_prompt_tool_calls("avant <tool_call>{\"name\":\"x\"");
         assert!(calls.is_empty());
         assert!(clean.contains("avant"));
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_strip_special_tokens() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let text =
+            "réponse normale avec du texte et du code\n<tool_call>{\"name\":\"x\"}</tool_call>\n"
+                .repeat(200);
+        let iters = 5_000usize;
+        let t = Instant::now();
+        let mut sink = 0usize;
+        for _ in 0..iters {
+            sink += strip_special_tokens(black_box(&text)).len();
+        }
+        eprintln!(
+            "strip_special_tokens: {:?} for {iters} iterations ({} bytes, sink={sink})",
+            t.elapsed(),
+            text.len()
+        );
     }
 
     #[test]

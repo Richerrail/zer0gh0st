@@ -25,8 +25,48 @@ pub enum Guard {
     Kill(f32),
 }
 
-/// Lit la température maximale connue (en °C), si disponible.
+/// Durée de validité du cache thermique (une lecture sysfs par seconde).
+const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+
+static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, Option<f32>)>>> =
+    std::sync::OnceLock::new();
+
+/// Lit la température maximale connue (en °C), avec cache TTL.
+///
+/// `hwmon` est un système de fichiers : le lire à chaque étape LLM coûte cher.
+/// Le garde-fou tolère une valeur vieille d'au plus une seconde.
 pub fn max_celsius() -> Option<f32> {
+    let mut slot = match CACHE.get_or_init(|| std::sync::Mutex::new(None)).lock() {
+        Ok(guard) => guard,
+        Err(_) => return read_max_celsius(),
+    };
+    cached_max_at(
+        std::time::Instant::now(),
+        &mut slot,
+        CACHE_TTL,
+        read_max_celsius,
+    )
+}
+
+/// Politique de cache, isolée pour être testable sans sysfs.
+fn cached_max_at(
+    now: std::time::Instant,
+    last: &mut Option<(std::time::Instant, Option<f32>)>,
+    ttl: std::time::Duration,
+    read: impl FnOnce() -> Option<f32>,
+) -> Option<f32> {
+    if let Some((at, value)) = *last {
+        if now.saturating_duration_since(at) < ttl {
+            return value;
+        }
+    }
+    let value = read();
+    *last = Some((now, value));
+    value
+}
+
+/// Lecture brute des capteurs `hwmon`.
+fn read_max_celsius() -> Option<f32> {
     #[cfg(target_os = "linux")]
     {
         let mut best: Option<f32> = None;
@@ -127,5 +167,34 @@ mod tests {
         assert_eq!(classify(87.9, l), Guard::Warn(87.9));
         assert_eq!(classify(88.0, l), Guard::Stop(88.0));
         assert_eq!(classify(92.0, l), Guard::Kill(92.0));
+    }
+
+    #[test]
+    fn thermal_cache_hits_within_ttl_and_refreshes_after() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let ttl = Duration::from_secs(1);
+        let mut slot = None;
+        let mut calls = 0u32;
+
+        let value = cached_max_at(t0, &mut slot, ttl, || {
+            calls += 1;
+            Some(42.0)
+        });
+        assert_eq!(value, Some(42.0));
+
+        let value = cached_max_at(t0 + Duration::from_millis(500), &mut slot, ttl, || {
+            calls += 1;
+            Some(99.0)
+        });
+        assert_eq!(value, Some(42.0), "valeur en cache attendue");
+        assert_eq!(calls, 1, "une seule lecture dans le TTL");
+
+        let value = cached_max_at(t0 + Duration::from_secs(2), &mut slot, ttl, || {
+            calls += 1;
+            Some(99.0)
+        });
+        assert_eq!(value, Some(99.0), "refresh après le TTL");
+        assert_eq!(calls, 2);
     }
 }

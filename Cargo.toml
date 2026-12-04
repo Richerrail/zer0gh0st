@@ -75,6 +75,15 @@ webpki-roots = "0.26"
 # Optionnel — uniquement pour la passerelle zer0-gw (feature "gateway") :
 axum = { version = "0.7", default-features = false, features = ["http1", "tokio", "json"], optional = true }
 
+# Compilation rapide : pas de LTO « fat » (plusieurs minutes). Le runtime
+# reste optimisé (opt-level 3) ; `release-fast` est conservé comme alias
+# explicite pour les scripts et benchmarks.
 [profile.release]
 opt-level = 3
-lto = true
+lto = false
+codegen-units = 16
+incremental = true
+strip = true
+
+[profile.release-fast]
+inherits = "release"

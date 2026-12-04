@@ -5,17 +5,42 @@
 
 /// Remplace les secrets par `[REDACTED]`.
 pub fn redact(input: &str) -> String {
+    // Cas dominant : un message normal ne contient aucun marqueur. On évite
+    // alors les multiples copies complètes (PEM, 3 préfixes, 6 clés).
+    if !may_contain_secret(input) {
+        return input.to_string();
+    }
+
     let mut out = input.to_string();
 
     // Blocs PEM complets.
-    out = redact_pem(&out);
+    if out.contains("-----BEGIN ") {
+        out = redact_pem(&out);
+    }
     // Tokens à préfixe connu.
-    out = redact_prefixed(&out, "sk-");
-    out = redact_prefixed(&out, "ghp_");
-    out = redact_prefixed(&out, "AKIA");
+    for prefix in ["sk-", "ghp_", "AKIA"] {
+        if out.contains(prefix) {
+            out = redact_prefixed(&out, prefix);
+        }
+    }
     // Assignations clé/valeur (api_key=..., token: ..., secret: ...).
-    out = redact_assignments(&out);
+    // Sans `=` ni `:`, aucune assignation n'est possible.
+    if out.contains('=') || out.contains(':') {
+        out = redact_assignments(&out);
+    }
     out
+}
+
+fn may_contain_secret(s: &str) -> bool {
+    if s.contains("-----BEGIN ") || s.contains("sk-") || s.contains("ghp_") || s.contains("AKIA") {
+        return true;
+    }
+    let lower = s.to_ascii_lowercase();
+    [
+        "api_key", "apikey", "api-key", "token", "secret", "password",
+    ]
+    .iter()
+    .any(|key| lower.contains(key))
 }
 
 fn redact_pem(s: &str) -> String {
@@ -78,71 +103,91 @@ fn redact_prefixed(s: &str, prefix: &str) -> String {
 }
 
 fn redact_assignments(s: &str) -> String {
-    // Repère `key = value` / `key: value` où key ∈ {api_key, token, secret, password}.
-    let keys = [
-        "api_key", "apikey", "api-key", "token", "secret", "password",
-    ];
-    let mut out = s.to_string();
-    for k in keys {
-        out = redact_one_assignment(&out, k);
-    }
-    out
-}
+    // Un seul passage : on cherche n'importe laquelle des clés, puis on
+    // valide `clé : valeur` / `clé = valeur`. L'ancienne version faisait six
+    // passes, chacune avec une copie `to_lowercase()` de tout le texte.
+    const API_KEYS: &[&str] = &["api_key", "apikey", "api-key"];
+    const TOKEN_KEYS: &[&str] = &["token"];
+    const SECRET_KEYS: &[&str] = &["secret"];
+    const PASSWORD_KEYS: &[&str] = &["password"];
 
-fn redact_one_assignment(s: &str, key: &str) -> String {
-    let lower = s.to_lowercase();
-    let mut out = String::with_capacity(s.len());
-    let mut search_from = 0usize;
     let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut copied = 0usize;
     let mut i = 0usize;
+
     while i < bytes.len() {
-        // Cherche la clé à partir de i (insensible à la casse).
-        if let Some(rel) = lower[i..].find(key) {
-            let kstart = i + rel;
-            let ke = kstart + key.len();
-            // Doit être un début de mot.
-            let before_ok = kstart == 0 || !is_word(bytes[kstart - 1] as char);
-            if !before_ok {
-                out.push_str(&s[i..=kstart]);
-                i = kstart + 1;
-                continue;
-            }
-            // Après la clé, on attend `:` ou `=` puis la valeur.
-            let mut j = ke;
-            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
-                j += 1;
-            }
-            if j < bytes.len() && (bytes[j] == b':' || bytes[j] == b'=') {
+        let first = bytes[i].to_ascii_lowercase();
+        let candidates: &[&str] = match first {
+            b'a' => API_KEYS,
+            b't' => TOKEN_KEYS,
+            b's' => SECRET_KEYS,
+            b'p' => PASSWORD_KEYS,
+            _ => &[],
+        };
+        let before_ok = i == 0 || !is_word(bytes[i - 1] as char);
+
+        if before_ok {
+            for &key in candidates {
+                let ke = i + key.len();
+                if ke > bytes.len() {
+                    continue;
+                }
+                let Some(word) = s.get(i..ke) else {
+                    continue;
+                };
+                if !word.eq_ignore_ascii_case(key) {
+                    continue;
+                }
+
+                let mut j = ke;
+                while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                    j += 1;
+                }
+                if j >= bytes.len() || (bytes[j] != b':' && bytes[j] != b'=') {
+                    continue;
+                }
                 j += 1;
                 while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
                     j += 1;
                 }
-                // Valeur = jusqu'au prochain espace/guillemet/retour.
+                let quote = if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                    let q = bytes[j];
+                    j += 1;
+                    Some(q)
+                } else {
+                    None
+                };
                 let vstart = j;
                 while j < bytes.len() {
-                    let c = bytes[j] as char;
-                    if c == ' ' || c == '\n' || c == '\r' || c == '"' || c == '\'' {
+                    let c = bytes[j];
+                    if let Some(q) = quote {
+                        if c == q {
+                            break;
+                        }
+                    } else if c == b' ' || c == b'\n' || c == b'\r' || c == b'"' || c == b'\'' {
                         break;
                     }
                     j += 1;
                 }
                 if j > vstart {
-                    out.push_str(&s[i..vstart]);
+                    out.push_str(&s[copied..vstart]);
                     out.push_str("[REDACTED]");
                     i = j;
-                    search_from = i;
-                    continue;
+                    copied = j;
+                    break;
                 }
             }
-            out.push_str(&s[i..=kstart]);
-            i = kstart + 1;
-            search_from = i;
-        } else {
-            out.push_str(&s[i..]);
+        }
+
+        if i >= bytes.len() {
             break;
         }
+        let ch = s[i..].chars().next().expect("index de caractère valide");
+        i += ch.len_utf8();
     }
-    let _ = search_from;
+
+    out.push_str(&s[copied..]);
     out
 }
 
@@ -170,6 +215,16 @@ mod tests {
     }
 
     #[test]
+    fn redacts_multiple_and_case_insensitive_assignments() {
+        let s = "API_KEY = valeur1 token: valeur2 password='valeur3'";
+        let r = redact(s);
+        assert_eq!(r.matches("[REDACTED]").count(), 3, "{r}");
+        assert!(!r.contains("valeur1"));
+        assert!(!r.contains("valeur2"));
+        assert!(!r.contains("valeur3"));
+    }
+
+    #[test]
     fn redacts_pem_block() {
         let s = "-----BEGIN RSA KEY-----\nMIIEabc\nline2\n-----END RSA KEY-----";
         let r = redact(s);
@@ -181,5 +236,40 @@ mod tests {
     fn leaves_harmless_text_untouched() {
         let s = "la session est terminée proprement";
         assert_eq!(redact(s), s);
+    }
+
+    #[test]
+    fn prose_mentioning_a_key_without_value_is_untouched() {
+        let s = "ce token est absent, ce secret aussi, sans deux-points";
+        assert_eq!(redact(s), s);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_redact() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let benign = "ligne de log sans information sensible : chemin /tmp/fichier et valeur 42\n"
+            .repeat(4_000);
+        let secret = format!(
+            "{}\napi_key = sk-ABCDEFGHIJKLMNOPQRSTUV0123\n{}",
+            "contexte normal\n".repeat(4_000),
+            "fin\n".repeat(100)
+        );
+        let iters = 100usize;
+
+        for (name, text) in [("benign", &benign), ("secret", &secret)] {
+            let t = Instant::now();
+            let mut sink = 0usize;
+            for _ in 0..iters {
+                sink += redact(black_box(text)).len();
+            }
+            eprintln!(
+                "redact {name}: {:?} for {iters} iterations ({} bytes, sink={sink})",
+                t.elapsed(),
+                text.len()
+            );
+        }
     }
 }

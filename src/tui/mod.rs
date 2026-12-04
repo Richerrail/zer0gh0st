@@ -7603,6 +7603,11 @@ fn estimate_tokens(app: &App) -> usize {
 
 /// Largeur en colonnes d'un texte (emoji = 2, combinants = 0).
 fn text_width(s: &str) -> usize {
+    // Fast-path : ASCII imprimable = 1 colonne par octet. On exclut les
+    // contrôles (tabulation, etc.) dont la largeur Unicode n'est pas 1.
+    if s.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) {
+        return s.len();
+    }
     use unicode_width::UnicodeWidthChar;
     s.chars()
         .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
@@ -7611,6 +7616,16 @@ fn text_width(s: &str) -> usize {
 
 /// Coupe un mot trop long pour la largeur, sans dépasser.
 fn hard_wrap(word: &str, width: usize) -> Vec<String> {
+    if width > 0 && word.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) {
+        let mut out = Vec::with_capacity(word.len().div_ceil(width));
+        let mut start = 0usize;
+        while start < word.len() {
+            let end = (start + width).min(word.len());
+            out.push(word[start..end].to_string());
+            start = end;
+        }
+        return out;
+    }
     use unicode_width::UnicodeWidthChar;
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -7639,13 +7654,18 @@ fn wrap_text(s: &str, width: usize) -> Vec<String> {
             out.push(String::new());
             continue;
         }
+        // Cas dominant : la ligne tient telle quelle. On évite toute la
+        // mécanique de tokens et les deux allocations par ligne.
+        if text_width(raw) <= width {
+            out.push(raw.trim_end().to_string());
+            continue;
+        }
         let mut cur = String::new();
         let mut cur_w = 0usize;
         for tok in raw.split_inclusive(' ') {
             let tw = text_width(tok);
             if cur_w + tw > width && cur_w > 0 {
-                out.push(cur.trim_end().to_string());
-                cur.clear();
+                push_trimmed(&mut out, &mut cur);
                 cur_w = 0;
             }
             if tw > width && cur.is_empty() {
@@ -7660,9 +7680,16 @@ fn wrap_text(s: &str, width: usize) -> Vec<String> {
                 cur_w += tw;
             }
         }
-        out.push(cur.trim_end().to_string());
+        push_trimmed(&mut out, &mut cur);
     }
     out
+}
+
+#[inline]
+fn push_trimmed(out: &mut Vec<String>, cur: &mut String) {
+    let end = cur.trim_end().len();
+    cur.truncate(end);
+    out.push(std::mem::take(cur));
 }
 
 #[cfg(test)]
@@ -8369,5 +8396,27 @@ mod tests {
         assert_eq!(super::block_at(&ranges, 15), None);
         assert_eq!(super::block_at(&ranges, 22), Some(7));
         assert_eq!(super::block_at(&[], 0), None);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_wrap_text() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let text = "ligne de texte normale avec des mots et du code x = 42;\n".repeat(400);
+        let unicode = "ligne accentuée avec des mots et des emojis 🦀✨ répétés\n".repeat(400);
+        for (name, s) in [("ascii", &text), ("unicode", &unicode)] {
+            let t = Instant::now();
+            let mut sink = 0usize;
+            for _ in 0..2_000 {
+                sink += super::wrap_text(black_box(s), 80).len();
+            }
+            eprintln!(
+                "wrap_text {name}: {:?} for 2000 iterations ({} bytes, sink={sink})",
+                t.elapsed(),
+                s.len()
+            );
+        }
     }
 }

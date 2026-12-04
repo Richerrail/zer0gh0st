@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::config;
 use crate::http_client;
 use crate::providers;
+use crate::util::cosine;
 
 /// One persistent memory entry. Always stored as `untrusted`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -427,22 +428,6 @@ pub async fn search(query: &str, k: usize) -> SearchOutcome {
         ranking_meaningful,
         trust_enforced: false,
         embedders_seen,
-    }
-}
-
-fn cosine(a: &[f32], b: &[f32]) -> f32 {
-    let mut dot = 0.0;
-    let mut na = 0.0;
-    let mut nb = 0.0;
-    for (x, y) in a.iter().zip(b.iter()) {
-        dot += x * y;
-        na += x * x;
-        nb += y * y;
-    }
-    if na == 0.0 || nb == 0.0 {
-        0.0
-    } else {
-        dot / (na.sqrt() * nb.sqrt())
     }
 }
 

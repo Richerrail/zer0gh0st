@@ -27,7 +27,7 @@ fn main() {
         let plafonne = zer0::diff::cap_diff_blocks(black_box(&base), 200);
         black_box(plafonne.len());
 
-        let jetons = zer0::knowledge::tokens(black_box(&base));
+        let jetons = zer0::knowledge::tokens_shared(black_box(&base));
         black_box(jetons.len());
 
         buf.push('x');

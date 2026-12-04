@@ -7,9 +7,12 @@
 
 use anyhow::{anyhow, Result};
 use rusqlite::{params, Connection};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::mods;
+use crate::util::cosine;
 
 /// Fichier SQLite de la base de connaissance.
 ///
@@ -588,25 +591,176 @@ const STOPWORDS: &[&str] = &[
     "juste",
 ];
 
+/// Tokens préparés : un seul texte minuscule + des tranches, au lieu d'une
+/// `String` allouée par mot. Utilisé par les chemins chauds (FTS, filtre KB).
+pub struct Tokens {
+    lower: String,
+    spans: Vec<(usize, usize)>,
+}
+
+impl Tokens {
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &str> + '_ {
+        self.spans.iter().map(|&(s, e)| &self.lower[s..e])
+    }
+}
+
+const TOKEN_CACHE_CAP: usize = 4;
+const TOKEN_CACHE_MAX_INPUT: usize = 256 * 1024;
+
+type TokenKey = (u64, u64, usize);
+type TokenCache = Mutex<VecDeque<(TokenKey, Arc<Tokens>)>>;
+
+static TOKEN_CACHE: OnceLock<TokenCache> = OnceLock::new();
+
+fn token_cache() -> &'static TokenCache {
+    TOKEN_CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn cache_get(key: TokenKey) -> Option<Arc<Tokens>> {
+    let mut cache = token_cache().lock().ok()?;
+    let pos = cache.iter().position(|(k, _)| *k == key)?;
+    let entry = cache.remove(pos)?;
+    let out = entry.1.clone();
+    cache.push_back(entry);
+    Some(out)
+}
+
+fn cache_put(key: TokenKey, prepared: Arc<Tokens>) {
+    let Ok(mut cache) = token_cache().lock() else {
+        return;
+    };
+    cache.push_back((key, prepared));
+    while cache.len() > TOKEN_CACHE_CAP {
+        cache.pop_front();
+    }
+}
+
 /// Mots significatifs d'une requête (minuscule, >=3 lettres, sans stopword).
+///
+/// Conservé pour l'API publique ; les chemins chauds utilisent
+/// [`tokens_shared`], qui évite de recopier les mots.
 pub fn tokens(raw: &str) -> Vec<String> {
-    raw.to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| t.len() >= 3 && !STOPWORDS.contains(t))
-        .map(|t| t.to_string())
-        .collect()
+    tokens_shared(raw).iter().map(str::to_owned).collect()
+}
+
+/// Tokenisation partagée et cachée : `knowledge_block` puis les passes AND/OR
+/// de FTS réutilisent la même préparation pour la même requête. Le cache est
+/// global, car la recherche SQLite tourne dans `spawn_blocking` (autre thread).
+pub fn tokens_shared(raw: &str) -> Arc<Tokens> {
+    if raw.len() > TOKEN_CACHE_MAX_INPUT {
+        return Arc::new(tokenize(raw));
+    }
+    let key = {
+        let (h1, h2) = hash2(raw);
+        (h1, h2, raw.len())
+    };
+    if let Some(hit) = cache_get(key) {
+        return hit;
+    }
+    let prepared = Arc::new(tokenize(raw));
+    cache_put(key, prepared.clone());
+    prepared
+}
+
+fn is_stopword(t: &str) -> bool {
+    static SORTED: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    let words = SORTED.get_or_init(|| {
+        let mut words = STOPWORDS.to_vec();
+        words.sort_unstable();
+        words.dedup();
+        words
+    });
+    words.binary_search(&t).is_ok()
+}
+
+#[inline]
+fn flush_token(lower: &String, start: &mut usize, spans: &mut Vec<(usize, usize)>) {
+    let end = lower.len();
+    if end - *start >= 3 && !is_stopword(&lower[*start..end]) {
+        spans.push((*start, end));
+    }
+    *start = end;
+}
+
+fn tokenize(raw: &str) -> Tokens {
+    let mut lower = String::with_capacity(raw.len());
+    let mut spans = Vec::with_capacity(raw.len() / 8);
+    let mut start = 0usize;
+
+    if raw.is_ascii() {
+        for &b in raw.as_bytes() {
+            if b.is_ascii_alphanumeric() {
+                lower.push(b.to_ascii_lowercase() as char);
+            } else {
+                flush_token(&lower, &mut start, &mut spans);
+            }
+        }
+    } else {
+        for ch in raw.chars() {
+            if ch.is_ascii() {
+                if ch.is_ascii_alphanumeric() {
+                    lower.push(ch.to_ascii_lowercase());
+                } else {
+                    flush_token(&lower, &mut start, &mut spans);
+                }
+            } else {
+                // Même découpage que `to_lowercase().split(!is_alphanumeric)`.
+                for lc in ch.to_lowercase() {
+                    if lc.is_alphanumeric() {
+                        lower.push(lc);
+                    } else {
+                        flush_token(&lower, &mut start, &mut spans);
+                    }
+                }
+            }
+        }
+    }
+    flush_token(&lower, &mut start, &mut spans);
+    Tokens { lower, spans }
+}
+
+#[inline]
+fn hash2(raw: &str) -> (u64, u64) {
+    let mut a = 0xcbf2_9ce4_8422_2325u64;
+    let mut b = 0x9e37_79b9_7f4a_7c15u64;
+    let mut chunks = raw.as_bytes().chunks_exact(8);
+    for c in &mut chunks {
+        let v = u64::from_le_bytes(c.try_into().expect("chunk de 8 octets"));
+        a = (a ^ v).wrapping_mul(0x1000_0000_01b3);
+        b = (b.rotate_left(27) ^ v).wrapping_mul(0x9e37_79b1_85eb_ca87);
+    }
+    for &x in chunks.remainder() {
+        a = (a ^ x as u64).wrapping_mul(0x1000_0000_01b3);
+        b = (b.rotate_left(11) ^ x as u64).wrapping_mul(0x9e37_79b1_85eb_ca87);
+    }
+    (a ^ raw.len() as u64, b ^ (raw.len() as u64).rotate_left(32))
 }
 
 /// Construit une requête FTS5 (guillemets par terme, liaison `op`).
 fn fts_query(raw: &str, op: &str) -> String {
-    let ts = tokens(raw);
+    let ts = tokens_shared(raw);
     if ts.is_empty() {
         return String::new();
     }
-    ts.iter()
-        .map(|t| format!("\"{t}\""))
-        .collect::<Vec<_>>()
-        .join(op)
+    let mut q =
+        String::with_capacity(ts.iter().map(|t| t.len() + 2).sum::<usize>() + op.len() * ts.len());
+    for (i, t) in ts.iter().enumerate() {
+        if i > 0 {
+            q.push_str(op);
+        }
+        q.push('"');
+        q.push_str(t);
+        q.push('"');
+    }
+    q
 }
 
 fn fts_search(c: &Connection, query: &str, limit: usize) -> Result<Vec<Hit>> {
@@ -760,22 +914,6 @@ fn search_blocking(
     });
     hits.truncate(limit);
     (hits, degraded)
-}
-
-fn cosine(a: &[f32], b: &[f32]) -> f32 {
-    let mut dot = 0.0;
-    let mut na = 0.0;
-    let mut nb = 0.0;
-    for (x, y) in a.iter().zip(b.iter()) {
-        dot += x * y;
-        na += x * x;
-        nb += y * y;
-    }
-    if na == 0.0 || nb == 0.0 {
-        0.0
-    } else {
-        dot / (na.sqrt() * nb.sqrt())
-    }
 }
 
 // ------------------------------------------------------------------- ingestion
@@ -1507,5 +1645,63 @@ mod tests {
         assert!(!tokens("a bb").iter().any(|t| t.len() < 3));
         // Stopwords connus retirés.
         assert!(!tokens("les des dans").iter().any(|t| t == "les"));
+    }
+
+    #[test]
+    fn tokens_handle_unicode_and_punctuation() {
+        assert_eq!(tokens("Café, ÉCOLE !"), vec!["café", "école"]);
+        assert_eq!(tokens("l'été à Paris"), vec!["paris"]);
+    }
+
+    #[test]
+    fn tokens_shared_keeps_the_same_content() {
+        let a = tokens_shared("cache rust mémoire");
+        let b = tokens_shared("cache rust mémoire");
+        let wa: Vec<&str> = a.iter().collect();
+        let wb: Vec<&str> = b.iter().collect();
+        assert_eq!(wa, vec!["cache", "rust", "mémoire"]);
+        assert_eq!(wa, wb);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_tokens() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let base: String = (0..400)
+            .map(|i| format!("ligne {i} : le contenu de test contient des mots repetes\n"))
+            .collect();
+        let iterations = 2000usize;
+        let mut sink = 0usize;
+
+        let t = Instant::now();
+        for _ in 0..iterations {
+            let toks = tokenize(black_box(&base));
+            sink += toks.len();
+        }
+        eprintln!("tokenize: {:?} (sink={sink})", t.elapsed());
+
+        let t = Instant::now();
+        for _ in 0..iterations {
+            let toks = tokens_shared(black_box(&base));
+            sink += toks.len();
+        }
+        eprintln!("tokens_shared cache hit: {:?} (sink={sink})", t.elapsed());
+
+        let t = Instant::now();
+        for _ in 0..iterations {
+            let toks = tokens(black_box(&base));
+            sink += toks.len();
+        }
+        eprintln!("tokens materialized: {:?} (sink={sink})", t.elapsed());
+
+        let varied: Vec<String> = (0..32).map(|i| format!("{base}variante {i}\n")).collect();
+        let t = Instant::now();
+        for i in 0..iterations {
+            let toks = tokens_shared(black_box(&varied[i % varied.len()]));
+            sink += toks.len();
+        }
+        eprintln!("tokens_shared varying: {:?} (sink={sink})", t.elapsed());
     }
 }
