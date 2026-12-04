@@ -18,6 +18,8 @@ use super::risk::palette;
 pub struct HeaderInfo {
     pub session_id: String,
     pub safe_mode: bool,
+    /// `/yolo` actif : confirmations destructives contournées.
+    pub yolo: bool,
     pub zc_on: bool,
     pub mic_on: bool,
     pub think: bool,
@@ -44,6 +46,7 @@ impl Default for HeaderInfo {
         Self {
             session_id: String::new(),
             safe_mode: true,
+            yolo: false,
             zc_on: false,
             mic_on: false,
             think: false,
@@ -175,6 +178,9 @@ pub fn draw(f: &mut Frame, area: Rect, info: &HeaderInfo) -> HeaderHit {
                 .add_modifier(Modifier::BOLD),
         );
         right.push((think_span, think_w));
+        if info.yolo {
+            right.push(pair(badge("⚠ YOLO", RED, true)));
+        }
         right.push(pair(badge("⛨ MODE SÛR", GREEN, info.safe_mode)));
         // Bouton STOP (rouge, cliquable).
         let stop_text = " ✋🏻 stop ESC ";

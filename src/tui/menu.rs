@@ -65,6 +65,7 @@ pub const TREE: &[Node] = &[
     n("menu", "/menu"),
     n("setup", "/setup"),
     n("codeexec", "/codeexec"),
+    n("yolo", "/yolo"),
     n("readwrite", "/readwrite"),
     n("stream", "/stream"),
     n("system", "/system"),

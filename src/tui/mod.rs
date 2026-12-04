@@ -1199,6 +1199,24 @@ fn handle_command(app: &mut App, text: &str, ui_tx: &UnboundedSender<UiEvent>) {
             app.streaming_text.clear();
             reset_message_views(app);
         }
+        "/yolo" => {
+            let on = match args.first().copied() {
+                Some("on") => true,
+                Some("off") => false,
+                None => !crate::confirm::yolo(),
+                Some(_) => {
+                    app.messages
+                        .push(ChatMessage::notice("usage: /yolo [on|off]"));
+                    return;
+                }
+            };
+            crate::confirm::set_yolo(on);
+            app.messages.push(ChatMessage::notice(if on {
+                "⚠ YOLO ON — les confirmations destructives sont contournées pour cette session. /yolo off pour revenir."
+            } else {
+                "YOLO OFF — les confirmations destructives sont de nouveau demandées."
+            }));
+        }
         "/new" => {
             app.conversation.clear();
             app.messages.clear();
@@ -1821,6 +1839,7 @@ fn handle_command(app: &mut App, text: &str, ui_tx: &UnboundedSender<UiEvent>) {
              /system                     prompt actif (local/cloud) + persona\n\
              /system local|cloud <texte> prompt dédié (… reset = défaut)\n\
              /stream [on|off]            streaming réseau (off = réponse en bloc)\n\
+             /yolo [on|off]              contourne les confirmations destructives (session)\n\
              /t0p                        moniteur système (CPU, RAM, temp, processus)\n\
              /0file [chemin]             explorateur de dossiers (copie du chemin)\n\
              /vault [status|lock]        coffre de clés (setup/unlock en CLI)\n\
@@ -6514,7 +6533,8 @@ fn build_header_info(app: &App) -> header::HeaderInfo {
     let mic_on = matches!(app.zc.state, crate::zerochan::State::Listening);
     header::HeaderInfo {
         session_id,
-        safe_mode: !app.code_exec,
+        safe_mode: !app.code_exec && !crate::confirm::yolo(),
+        yolo: crate::confirm::yolo(),
         zc_on: app.zc.on,
         mic_on,
         think: app.thinking,

@@ -47,6 +47,8 @@ impl Pending {
 }
 
 static UI_ATTACHED: AtomicBool = AtomicBool::new(false);
+/// Bascule `/yolo` : contourne les confirmations destructives pour la session.
+static YOLO: AtomicBool = AtomicBool::new(false);
 static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 /// Canal UI global (pour notifier un modal depuis un thread de calcul).
 static UI_TX: Mutex<Option<tokio::sync::mpsc::UnboundedSender<crate::event::UiEvent>>> =
@@ -83,6 +85,7 @@ pub fn notify(tool: &str, args: &str, risk: RiskLevel) {
 /// À l'arrêt de la TUI : plus de confirmation interactive.
 pub fn detach_ui() {
     UI_ATTACHED.store(false, Ordering::SeqCst);
+    set_yolo(false);
     // Répond Cancel à toute demande en attente (évite un blocage au shutdown).
     if let Some(p) = PENDING.lock().unwrap().take() {
         p.answer(Decision::Cancel);
@@ -91,6 +94,15 @@ pub fn detach_ui() {
 
 pub fn ui_attached() -> bool {
     UI_ATTACHED.load(Ordering::SeqCst)
+}
+
+/// Active/désactive le contournement des confirmations destructives.
+pub fn set_yolo(on: bool) {
+    YOLO.store(on, Ordering::SeqCst);
+}
+
+pub fn yolo() -> bool {
+    YOLO.load(Ordering::SeqCst)
 }
 
 /// Demande une confirmation. Ne bloque jamais sans UI (retourne `Cancel`).
@@ -103,6 +115,9 @@ pub async fn request(
 ) -> Decision {
     if !ui_attached() {
         return Decision::Cancel;
+    }
+    if yolo() {
+        return Decision::Confirm;
     }
     let (tx, rx) = oneshot::channel();
     {
@@ -174,6 +189,24 @@ mod tests {
             .expect("request a bloqué sans UI")
         });
         assert_eq!(d, Decision::Cancel);
+    }
+
+    #[test]
+    fn yolo_auto_confirms_destructive_requests() {
+        let _g = crate::confirm::test_lock();
+        attach_ui();
+        set_yolo(true);
+        let d = tokio::runtime::Runtime::new().unwrap().block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                request("code_exec", "rm -rf x", RiskLevel::Shell, None, None),
+            )
+            .await
+            .expect("request a bloqué malgré yolo")
+        });
+        assert_eq!(d, Decision::Confirm);
+        set_yolo(false);
+        detach_ui();
     }
 
     #[test]
