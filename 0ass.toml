@@ -1,0 +1,27 @@
+# Profil 0ass — zer0gh0st (mesure PGO).
+#
+# La charge est un workload synthétique (examples/workload.rs) qui exerce des
+# fonctions pures du coeur : diff, tokenisation, troncature UTF-8.
+
+[project]
+name = "zer0gh0st"
+kind = "rust"
+source_roots = ["src"]
+
+[build]
+command = "cargo build --release --example workload"
+binary = "target\\release\\examples\\workload.exe"
+
+[run]
+command = "target\\release\\examples\\workload.exe"
+warmup = 3
+runs = 20
+
+[verify]
+check = []
+test = []
+
+[asm]
+target_cpu = "generic"
+full_export = false
+keep_fallback = false
