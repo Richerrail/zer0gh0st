@@ -22,6 +22,14 @@ use anyhow::{anyhow, Context, Result};
 /// URL attendue par le provider `local` (voir `providers.rs`).
 pub const BASE_URL: &str = "http://127.0.0.1:8080";
 
+/// Fenêtre de contexte du serveur local (`-c` passé à llama.cpp).
+///
+/// Défaut 2048 : en chat, c'est suffisant et le préfill coûte proportionnellement
+/// moins cher sur CPU. `ZER0_CTX` permet d'augmenter.
+pub fn context_window() -> u64 {
+    env_u64("ZER0_CTX", 2048)
+}
+
 fn env_u64(name: &str, default: u64) -> u64 {
     std::env::var(name)
         .ok()
@@ -319,8 +327,9 @@ pub async fn ensure(wanted: Option<&str>) -> Result<String> {
     // pour « salut ». `ZER0_THREADS_BATCH` permet d'ajuster.
     let batch = env_u64("ZER0_THREADS_BATCH", (threads / 2).max(1));
     // Contexte volontairement petit : en chat, 2048 suffit et le préfill
-    // coûte proportionnellement moins cher.
-    let ctx = env_u64("ZER0_CTX", 2048);
+    // coûte proportionnellement moins cher. Source unique : `context_window()`,
+    // que le client utilise aussi pour borner l'historique envoyé.
+    let ctx = context_window();
     // GPU : les autres utilisateurs en ont. `auto` (défaut) demande au binaire
     // ses backends (CUDA/Vulkan/ROCm) ; macOS = Metal, toujours disponible.
     let gpu = gpu_layers(&bin);
