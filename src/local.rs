@@ -15,7 +15,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
 
@@ -79,7 +80,12 @@ pub fn scan_models_in(dir: &Path) -> Vec<(String, PathBuf)> {
     }
     let mut out = Vec::new();
     walk(dir, &mut out);
-    out.sort_by_key(|(id, _)| id.to_lowercase());
+    // Clé minuscule précalculée une fois (O(n)) au lieu d'être recalculée à
+    // chaque comparaison par `sort_by_key` (O(n log n)).
+    let mut keyed: Vec<(String, (String, PathBuf))> =
+        out.into_iter().map(|e| (e.0.to_lowercase(), e)).collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out: Vec<(String, PathBuf)> = keyed.into_iter().map(|(_, e)| e).collect();
     out.dedup_by(|a, b| a.0 == b.0);
     out
 }
@@ -111,14 +117,136 @@ pub fn resolve_model(models: &[(String, PathBuf)], wanted: Option<&str>) -> Opti
     models.first().map(|(_, p)| p.clone())
 }
 
-/// Binaire `llama-server` : `ZER0_LLAMA_SERVER`, puis le PATH, puis l'ancien
-/// build local (conservé pour les utilisateurs qui l'ont déjà).
+/// Cherche `name` dans `dir` et ses sous-dossiers (profondeur bornée).
+fn find_in_dir(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
+    let direct = dir.join(name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if depth == 0 {
+        return None;
+    }
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_in_dir(&path, name, depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Emplacements usuels de `llama-server`, toutes plateformes.
+fn server_candidates() -> Vec<PathBuf> {
+    let name = if cfg!(windows) {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    };
+    let mut out = Vec::new();
+    // À côté du binaire zer0 (paquet portable).
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            out.push(dir.join(name));
+        }
+    }
+
+    if cfg!(windows) {
+        for var in [
+            "LOCALAPPDATA",
+            "APPDATA",
+            "ProgramFiles",
+            "ProgramW6432",
+            "ProgramData",
+        ] {
+            if let Ok(base) = std::env::var(var) {
+                let base = PathBuf::from(base);
+                out.push(base.join("zer0gh0st").join("bin").join(name));
+                out.push(base.join("llama.cpp").join("build").join("bin").join(name));
+                out.push(base.join("llama.cpp").join(name));
+                // Chocolatey : shim dans `C:\ProgramData\chocolatey\bin`.
+                out.push(base.join("chocolatey").join("bin").join(name));
+            }
+        }
+        if let Ok(home) = std::env::var("USERPROFILE") {
+            let home = PathBuf::from(home);
+            out.push(
+                home.join("scoop")
+                    .join("apps")
+                    .join("llama.cpp")
+                    .join("current")
+                    .join(name),
+            );
+            out.push(home.join("scoop").join("shims").join(name));
+            out.push(
+                home.join(".local")
+                    .join("share")
+                    .join("zer0")
+                    .join("llama.cpp")
+                    .join("build")
+                    .join("bin")
+                    .join(name),
+            );
+        }
+        // Paquets WinGet `ggml.llamacpp_*` (installation sans PATH).
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let pkgs = PathBuf::from(local)
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Packages");
+            if let Ok(entries) = std::fs::read_dir(&pkgs) {
+                for entry in entries.flatten() {
+                    let dirname = entry.file_name().to_string_lossy().to_lowercase();
+                    if dirname.contains("llamacpp") || dirname.contains("llama.cpp") {
+                        if let Some(found) = find_in_dir(&entry.path(), name, 3) {
+                            out.push(found);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for base in [
+            "/usr/bin",
+            "/usr/local/bin",
+            "/opt/homebrew/bin",
+            "/usr/local/opt/llama.cpp/bin",
+            "/home/linuxbrew/.linuxbrew/bin",
+            "/opt/llama.cpp/build/bin",
+        ] {
+            out.push(PathBuf::from(base).join(name));
+        }
+        let home = crate::platform::home();
+        if !home.is_empty() {
+            let home = PathBuf::from(home);
+            out.push(home.join(".local").join("bin").join(name));
+            out.push(home.join(".cargo").join("bin").join(name));
+            out.push(
+                home.join(".local")
+                    .join("share")
+                    .join("zer0")
+                    .join("llama.cpp")
+                    .join("build")
+                    .join("bin")
+                    .join(name),
+            );
+        }
+    }
+    out
+}
+
+/// Binaire `llama-server` : `ZER0_LLAMA_SERVER`, puis les emplacements usuels
+/// (WinGet, Scoop, Homebrew, /usr/local/bin…), puis le PATH.
 pub fn server_bin() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("ZER0_LLAMA_SERVER") {
         let p = PathBuf::from(p.trim());
         if p.is_file() {
             return Some(p);
         }
+    }
+    if let Some(found) = server_candidates().into_iter().find(|p| p.is_file()) {
+        return Some(found);
     }
     if crate::platform::has("llama-server") {
         return Some(PathBuf::from(if cfg!(windows) {
@@ -127,9 +255,7 @@ pub fn server_bin() -> Option<PathBuf> {
             "llama-server"
         }));
     }
-    let legacy = crate::platform::home() + "/.local/share/zer0/llama.cpp/build/bin/llama-server";
-    let legacy = PathBuf::from(legacy);
-    legacy.is_file().then_some(legacy)
+    None
 }
 
 pub fn pid_path() -> PathBuf {
@@ -195,8 +321,11 @@ fn proc_starttime(pid: u32) -> Option<u64> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn proc_starttime(_pid: u32) -> Option<u64> {
-    None
+fn proc_starttime(pid: u32) -> Option<u64> {
+    // Windows/macOS : heure de démarrage (epoch) via sysinfo.
+    let sys = sysinfo::System::new_all();
+    sys.process(sysinfo::Pid::from_u32(pid))
+        .map(|p| p.start_time())
 }
 
 /// Nom du processus (`/proc/<pid>/comm` sous Linux). `None` si mort.
@@ -245,10 +374,20 @@ fn is_owned_llama(pid: &OwnedPid) -> bool {
     }
     #[cfg(not(unix))]
     {
-        // Windows : ni `/proc` ni `kill -0` sans dépendance supplémentaire.
-        // Repli assumé sur le PID (comportement historique) — un PID réutilisé
-        // par un autre processus n'est pas détecté ici.
-        let _ = pid;
+        // Windows : vérifier que le PID existe, que son nom est bien un serveur
+        // llama, et — si le fichier PID contient une heure de démarrage — que
+        // c'est le même processus (pas un PID réutilisé).
+        let sys = sysinfo::System::new_all();
+        let Some(proc_) = sys.process(sysinfo::Pid::from_u32(pid.pid)) else {
+            return false;
+        };
+        let name = proc_.name().to_string_lossy().to_ascii_lowercase();
+        if !name.contains("llama") {
+            return false;
+        }
+        if let Some(expected) = pid.starttime {
+            return proc_.start_time() == expected;
+        }
         true
     }
 }
@@ -877,17 +1016,188 @@ pub fn embed_args(model: &Path, threads: u64, ctx: u64) -> Vec<String> {
     ]
 }
 
-/// Le serveur d'embedding répond-il ?
+/// Le serveur d'embedding répond-il ? (attente longue, pour le démarrage)
 pub async fn embed_is_up() -> bool {
+    embed_is_up_timeout(1200).await
+}
+
+async fn embed_is_up_timeout(ms: u64) -> bool {
     let url = format!("{}/v1/models", embed_base_url());
     match crate::http_client::HTTP_CLIENT
         .get(&url)
-        .timeout(Duration::from_millis(1200))
+        .timeout(Duration::from_millis(ms))
         .send()
         .await
     {
         Ok(r) => r.status().is_success(),
         Err(_) => false,
+    }
+}
+
+/// Cache de disponibilité pour le **chemin de recherche**.
+///
+/// Une recherche de connaissance ne doit pas payer 1,2 s quand l'embedder est
+/// absent : probe courte (250 ms) et résultat mémorisé (10 s si up, 60 s si down).
+static EMBED_PROBE: std::sync::Mutex<Option<(std::time::Instant, bool)>> =
+    std::sync::Mutex::new(None);
+
+const EMBED_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+
+fn probe_ttl(up: bool) -> Duration {
+    if up {
+        Duration::from_secs(10)
+    } else {
+        Duration::from_secs(60)
+    }
+}
+
+pub(crate) fn set_embed_probe(up: bool) {
+    if let Ok(mut g) = EMBED_PROBE.lock() {
+        *g = Some((std::time::Instant::now(), up));
+    }
+}
+
+/// Disponibilité rapide et mémorisée, sans tenter de démarrer le serveur.
+pub async fn embed_available() -> bool {
+    if let Ok(g) = EMBED_PROBE.lock() {
+        if let Some((t, up)) = *g {
+            if t.elapsed() < probe_ttl(up) {
+                return up;
+            }
+        }
+    }
+    let up = embed_is_up_timeout(EMBED_PROBE_TIMEOUT.as_millis() as u64).await;
+    set_embed_probe(up);
+    up
+}
+
+static LAST_CHAT_SECS: AtomicU64 = AtomicU64::new(0);
+static STARTED_BY_US: AtomicBool = AtomicBool::new(false);
+static IDLE_STOPPED: AtomicBool = AtomicBool::new(false);
+static STOPPED_NOTICE: AtomicBool = AtomicBool::new(false);
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Marque une activité de chat : réarme le minuteur de veille.
+pub fn touch_chat_activity() {
+    LAST_CHAT_SECS.store(now_secs(), Ordering::Relaxed);
+}
+
+/// Vrai **une seule fois** si l'embedder a été arrêté (veille/mémoire) et
+/// attend une relance manuelle. Le message doit proposer `/embeddings start`.
+pub fn take_embed_stopped_notice() -> bool {
+    STOPPED_NOTICE.swap(false, Ordering::Relaxed)
+}
+
+fn note_embed_stopped() {
+    STOPPED_NOTICE.store(true, Ordering::Relaxed);
+}
+
+fn clear_embed_stopped() {
+    STOPPED_NOTICE.store(false, Ordering::Relaxed);
+    IDLE_STOPPED.store(false, Ordering::Relaxed);
+}
+
+fn total_memory_bytes() -> Option<u64> {
+    static TOTAL: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *TOTAL.get_or_init(|| {
+        let mut sys = sysinfo::System::new();
+        sys.refresh_memory();
+        let total = sys.total_memory();
+        if total == 0 {
+            None
+        } else {
+            Some(total)
+        }
+    })
+}
+
+/// Sur Linux ou sur une machine à faible RAM, on ne relance pas l'embedder
+/// automatiquement après une veille/arrêt mémoire : l'utilisateur décide via
+/// `/embeddings start`. Ailleurs, la relance au chat reste automatique.
+pub fn manual_embed_restart() -> bool {
+    cfg!(target_os = "linux")
+        || total_memory_bytes().is_some_and(|total| total < 8 * 1024 * 1024 * 1024)
+}
+
+/// Relance l'embedder à l'envoi d'un message, **sauf** en mode manuel.
+pub fn spawn_embed_restart_for_chat() {
+    if manual_embed_restart() {
+        return;
+    }
+    let enabled = crate::config::load_global_arc()
+        .embeddings
+        .as_ref()
+        .map(|e| e.warm_start)
+        .unwrap_or(false);
+    if !enabled {
+        return;
+    }
+    tokio::spawn(async {
+        let _ = warm_start_embed_if_allowed().await;
+    });
+}
+
+/// Veille : arrête l'embedder **lancé par zer0** après N minutes sans chat.
+///
+/// Un serveur démarré par l'utilisateur n'est jamais arrêté (suivi par
+/// `STARTED_BY_US`). Le prochain message le relance en arrière-plan.
+pub async fn embed_idle_watchdog() {
+    let mut ticker = tokio::time::interval(Duration::from_secs(10));
+    loop {
+        ticker.tick().await;
+        // Protection mémoire prioritaire : même hors veille, si la RAM libre
+        // tombe sous le plancher (compilation, autre charge), on arrête
+        // l'embedder que zer0 a lancé.
+        if STARTED_BY_US.load(Ordering::Relaxed) {
+            if let Some(available) = available_memory_bytes() {
+                let floor = min_available_bytes();
+                if available < floor {
+                    if stop_embed_if_owned() {
+                        note_embed_stopped();
+                        crate::logging::log_warn(
+                            "embed_low_memory_stopped",
+                            serde_json::json!({
+                                "available_mb": available / (1024 * 1024),
+                                "min_mb": floor / (1024 * 1024),
+                            }),
+                        );
+                    }
+                    continue;
+                }
+            }
+        }
+        let cfg = crate::config::load_global_arc();
+        let Some(e) = cfg.embeddings.clone() else {
+            continue;
+        };
+        if !e.warm_start {
+            continue;
+        }
+        let idle_min = e.idle_stop_minutes.unwrap_or(5);
+        if idle_min == 0 {
+            continue;
+        }
+        if !STARTED_BY_US.load(Ordering::Relaxed) || IDLE_STOPPED.load(Ordering::Relaxed) {
+            continue;
+        }
+        let last = LAST_CHAT_SECS.load(Ordering::Relaxed);
+        if last == 0 {
+            continue;
+        }
+        if now_secs().saturating_sub(last) >= idle_min.saturating_mul(60) && stop_embed_if_owned() {
+            IDLE_STOPPED.store(true, Ordering::Relaxed);
+            note_embed_stopped();
+            crate::logging::log_info(
+                "embed_idle_stopped",
+                serde_json::json!({ "idle_min": idle_min }),
+            );
+        }
     }
 }
 
@@ -929,6 +1239,8 @@ pub async fn ensure_embed(wanted: Option<&str>) -> Result<String> {
         // Les threads sont lus **au démarrage** du serveur : `ZER0_EMBED_THREADS`
         // n'a aucun effet sur un serveur déjà lancé. Le dire, sinon on croit
         // l'avoir accéléré (constaté : « j'ai mis 4 threads, rien ne change »).
+        set_embed_probe(true);
+        clear_embed_stopped();
         return Ok(
             "serveur d'embedding déjà actif — les threads sont lus à son \
 démarrage : `zer0 kb embed stop` puis relancer pour les changer"
@@ -969,37 +1281,149 @@ démarrage : `zer0 kb embed stop` puis relancer pour les changer"
             cmd.stderr(Stdio::null());
         }
     }
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("démarrage de {}", bin.display()))?;
+    STARTED_BY_US.store(true, Ordering::Relaxed);
     if let Some(pid) = child.id() {
         write_pid_at(&embed_pid_path(), pid);
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(90);
     while std::time::Instant::now() < deadline {
         if embed_is_up().await {
+            set_embed_probe(true);
             return Ok(format!(
                 "serveur d'embedding démarré — {} ({} threads, ctx {ctx}, port {EMBED_PORT})",
                 model.display(),
                 threads
             ));
         }
+        // Le chargement du modèle fait monter la RAM (surtout en parallèle
+        // d'une compilation) : si le plancher est franchi, on abandonne.
+        if let Some(available) = available_memory_bytes() {
+            let floor = min_available_bytes();
+            if available < floor {
+                let _ = child.kill().await;
+                let _ = std::fs::remove_file(embed_pid_path());
+                set_embed_probe(false);
+                STARTED_BY_US.store(false, Ordering::Relaxed);
+                return Err(anyhow!(
+                    "démarrage de l'embedder annulé : mémoire insuffisante \
+                     ({} Mio libres < {} Mio)",
+                    available / (1024 * 1024),
+                    floor / (1024 * 1024)
+                ));
+            }
+        }
         tokio::time::sleep(Duration::from_millis(400)).await;
     }
+    let _ = child.kill().await;
+    let _ = std::fs::remove_file(embed_pid_path());
+    set_embed_probe(false);
+    STARTED_BY_US.store(false, Ordering::Relaxed);
     Err(anyhow!(
         "serveur d'embedding muet après 90 s — journal : {}",
         embed_log_path().display()
     ))
 }
 
+/// Mémoire disponible en octets (sysinfo), si connue.
+fn available_memory_bytes() -> Option<u64> {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_memory();
+    let available = sys.available_memory();
+    if available == 0 {
+        None
+    } else {
+        Some(available)
+    }
+}
+
+/// Plancher de mémoire à préserver pendant le chargement/la compilation.
+/// Sous ce seuil, on n'insiste pas : on annule/arrête l'embedder.
+fn min_available_bytes() -> u64 {
+    std::env::var("ZER0_EMBED_MIN_AVAILABLE_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(1024)
+        .saturating_mul(1024 * 1024)
+}
+
+/// Vrai si un serveur d'embedding **lancé par zer0** tourne encore
+/// (marqueur PID présent et processus possédé par zer0).
+fn embed_owned_by_zer0() -> bool {
+    let Some(owned) = read_pid_at(&embed_pid_path()) else {
+        return false;
+    };
+    is_owned_llama(&owned)
+}
+
+/// Démarre l'embedder local en arrière-plan **si** l'utilisateur l'a demandé
+/// (`embeddings.warm_start = true`) et si les garde-fous sont respectés :
+/// `llama-server` + GGUF présents, RAM disponible suffisante (machine 4 Go
+/// incluse : sous le seuil, on ne démarre pas).
+pub async fn warm_start_embed_if_allowed() -> Option<String> {
+    let cfg = crate::config::load_global_arc();
+    let e = cfg.embeddings.clone()?;
+    if !e.warm_start || e.provider.as_deref() != Some("local-embed") {
+        return None;
+    }
+    let model = e.model?;
+    // Déjà actif : s'il porte notre marqueur PID, on l'adopte pour que la
+    // veille et le garde-fou mémoire s'appliquent. Un serveur manuel (sans
+    // marqueur) reste intouché.
+    if embed_available().await {
+        if embed_owned_by_zer0() {
+            STARTED_BY_US.store(true, Ordering::Relaxed);
+        }
+        return None;
+    }
+    if server_bin().is_none() || !embed_model_path(&model).is_file() {
+        return None;
+    }
+    let min_mb: u64 = std::env::var("ZER0_EMBED_WARM_MIN_MB")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(2560);
+    if let Some(available) = available_memory_bytes() {
+        if available < min_mb.saturating_mul(1024 * 1024) {
+            crate::logging::log_warn(
+                "embed_warm_skip_low_memory",
+                serde_json::json!({
+                    "available_mb": available / (1024 * 1024),
+                    "min_mb": min_mb,
+                }),
+            );
+            return None;
+        }
+    }
+    match ensure_embed(Some(&model)).await {
+        Ok(msg) => {
+            crate::logging::log_info("embed_warm_started", serde_json::json!({ "model": model }));
+            Some(msg)
+        }
+        Err(err) => {
+            crate::logging::log_warn(
+                "embed_warm_failed",
+                serde_json::json!({ "error": err.to_string() }),
+            );
+            None
+        }
+    }
+}
+
 /// Arrête le serveur d'embedding **si c'est bien le nôtre**.
 pub fn stop_embed_if_owned() -> bool {
     cleanup_stale_embed_pid();
     let Some(owned) = read_pid_at(&embed_pid_path()) else {
+        set_embed_probe(false);
+        STARTED_BY_US.store(false, Ordering::Relaxed);
         return false;
     };
     if !is_owned_llama(&owned) {
         let _ = std::fs::remove_file(embed_pid_path());
+        set_embed_probe(false);
+        STARTED_BY_US.store(false, Ordering::Relaxed);
         return false;
     }
     let pid = owned.pid;
@@ -1023,6 +1447,8 @@ pub fn stop_embed_if_owned() -> bool {
             .status();
     }
     let _ = std::fs::remove_file(embed_pid_path());
+    set_embed_probe(false);
+    STARTED_BY_US.store(false, Ordering::Relaxed);
     true
 }
 
@@ -1174,6 +1600,34 @@ mod embed_tests {
         );
         // Deux serveurs distincts : l'embedding ne doit jamais prendre 8080.
         assert!(!joined.contains("--port 8080"));
+    }
+
+    #[test]
+    fn finds_llama_server_in_nested_dir() {
+        let dir = std::env::temp_dir().join(format!("zer0-llama-find-{}", std::process::id()));
+        let sub = dir.join("a").join("b");
+        std::fs::create_dir_all(&sub).unwrap();
+        let name = if cfg!(windows) {
+            "llama-server.exe"
+        } else {
+            "llama-server"
+        };
+        std::fs::write(sub.join(name), b"").unwrap();
+        assert_eq!(find_in_dir(&dir, name, 3), Some(sub.join(name)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn foreign_pid_is_not_owned_llama() {
+        // Le processus de test n'est pas un serveur llama : il ne doit jamais
+        // être considéré comme « notre » serveur (protection contre un PID
+        // réutilisé).
+        let owned = OwnedPid {
+            pid: std::process::id(),
+            starttime: None,
+        };
+        assert!(!is_owned_llama(&owned));
     }
 
     #[test]

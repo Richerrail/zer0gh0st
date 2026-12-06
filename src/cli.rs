@@ -39,9 +39,10 @@ struct Cli {
     no_tools: bool,
 
     /// Cap the number of tokens generated per model call.
-    /// Kept low by default: many providers count the *reserved* output against
-    /// the rate limit, so a huge value burns free-tier quota fast.
-    #[arg(long, default_value_t = 8192)]
+    /// Kept moderate by default: many providers count the *reserved* output
+    /// against the rate limit, so a huge value burns free-tier quota fast.
+    /// Les modèles `:free` restent plafonnés à 2048 par `effective_max_tokens`.
+    #[arg(long, default_value_t = 16384)]
     max_tokens: u32,
 
     /// Enable the model's reasoning/thinking mode (much slower on weak CPUs).
@@ -491,6 +492,11 @@ enum KbAction {
     Rebuild,
     /// Retire de l'index les sources dont le fichier n'existe plus.
     Purge,
+    /// Cache d'embeddings : stats (défaut), purge, ou limite en Mio.
+    Cache {
+        /// `stats`, `purge`, ou une limite en Mio (ex. `128`).
+        action: Option<String>,
+    },
     /// Fusionne les sources en double (chemin absolu vs relatif).
     Dedupe,
     /// Retire de l'index les sources dont le chemin contient ce motif.
@@ -727,6 +733,15 @@ pub async fn entry() -> Result<()> {
             read_write: true,
             code_exec: true,
         });
+        // Démarrage opt-in de l'embedder local, en arrière-plan. Les garde-fous
+        // (binaire, GGUF, RAM suffisante) sont dans `local::warm_start_embed_if_allowed`.
+        crate::local::touch_chat_activity();
+        tokio::spawn(async {
+            let _ = crate::local::warm_start_embed_if_allowed().await;
+        });
+        tokio::spawn(async {
+            crate::local::embed_idle_watchdog().await;
+        });
         return run_once(
             settings,
             system,
@@ -746,6 +761,15 @@ pub async fn entry() -> Result<()> {
         all_tools: all_tools.clone(),
         read_write: true,
         code_exec: cli.allow_exec,
+    });
+
+    // Démarrage opt-in de l'embedder local, en arrière-plan (non bloquant).
+    crate::local::touch_chat_activity();
+    tokio::spawn(async {
+        let _ = crate::local::warm_start_embed_if_allowed().await;
+    });
+    tokio::spawn(async {
+        crate::local::embed_idle_watchdog().await;
     });
 
     tui::run(
@@ -1143,6 +1167,7 @@ async fn kb_cmd(action: KbAction) -> Result<()> {
         }
         KbAction::Rebuild => commands::kb_rebuild()?,
         KbAction::Purge => commands::kb_purge()?,
+        KbAction::Cache { action } => commands::kb_cache(action.as_deref())?,
         KbAction::Dedupe => commands::kb_dedupe()?,
         KbAction::Drop { source } => commands::kb_drop(&source)?,
         KbAction::Log { lines } => commands::kb_log(lines),

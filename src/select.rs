@@ -64,7 +64,25 @@ pub fn classify(problem: &str) -> Category {
     // `to_lowercase`, NOT `to_ascii_lowercase`: the latter strips accents and
     // makes every accented keyword (`équation`, `dérivée`, `écris`...) dead.
     let p = problem.to_lowercase();
-    let has = |words: &[&str]| words.iter().any(|w| contains_word(&p, w));
+    // Un seul découpage en mots, puis appartenance : l'ancienne version
+    // rescannait tout le texte pour chacun des ~75 mots-clés (O(K·N)).
+    let mut words: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for w in p.split(|c: char| !c.is_alphanumeric()) {
+        if !w.is_empty() {
+            words.insert(w);
+        }
+    }
+    let has = |list: &[&str]| {
+        list.iter().any(|w| {
+            // Les mots-clés à symbole (`c++`) ou à plusieurs mots
+            // (`combien font`) gardent la recherche de sous-chaîne bornée.
+            if w.chars().all(|c| c.is_alphanumeric()) {
+                words.contains(*w)
+            } else {
+                contains_word(&p, w)
+            }
+        })
+    };
 
     if has(&[
         "image",
@@ -394,5 +412,13 @@ mod tests {
         // (to_ascii_lowercase les tuait)
         assert_eq!(classify("résous cette équation"), Category::Math);
         assert_eq!(classify("écris un poème"), Category::Writing);
+    }
+
+    #[test]
+    fn classify_handles_symbol_and_phrase_keywords() {
+        assert_eq!(classify("?cris du c++"), Category::Code);
+        assert_eq!(classify("combien font 2 + 2"), Category::Math);
+        // Fronti?re de mot : `api` ne doit pas matcher dans `rapide`.
+        assert_eq!(classify("sois rapide"), Category::Fast);
     }
 }

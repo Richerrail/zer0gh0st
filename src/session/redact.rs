@@ -3,6 +3,21 @@
 //! Sans dépendance `regex` : on repère les motifs par analyse simple. Le but
 //! est d'éviter qu'une clé/Token/PEM n'apparaisse en clair dans le JSONL.
 
+use memchr::{memchr, memchr3};
+
+/// Taille échantillonnée avant de décider si un scan complet vaut le coup.
+const RARE_SAMPLE: usize = 1_024;
+
+/// Vrai si le texte contient une lettre rare présente dans tous les mots-clés
+/// (`api_key`/`apikey`/`api-key`/`token` → k, `secret` → c, `password` → w,
+/// `api_key` → y). Si aucune n'est présente, aucun mot-clé ne peut l'être.
+fn has_rare_letter(bytes: &[u8]) -> bool {
+    memchr3(b'k', b'w', b'c', bytes).is_some()
+        || memchr(b'y', bytes).is_some()
+        || memchr3(b'K', b'W', b'C', bytes).is_some()
+        || memchr(b'Y', bytes).is_some()
+}
+
 /// Remplace les secrets par `[REDACTED]`.
 pub fn redact(input: &str) -> String {
     // Cas dominant : un message normal ne contient aucun marqueur. On évite
@@ -34,6 +49,14 @@ pub fn redact(input: &str) -> String {
 fn may_contain_secret(s: &str) -> bool {
     if s.contains("-----BEGIN ") || s.contains("sk-") || s.contains("ghp_") || s.contains("AKIA") {
         return true;
+    }
+    // Pré-filtre : les textes sans aucune lettre rare (logs numériques,
+    // identifiants hexadécimaux…) ne peuvent contenir aucun mot-clé. On paie
+    // un scan `memchr` mais on évite la copie minuscule + 6 `contains`.
+    let bytes = s.as_bytes();
+    let sampled = bytes.len().min(RARE_SAMPLE);
+    if !has_rare_letter(&bytes[..sampled]) && (sampled == bytes.len() || !has_rare_letter(bytes)) {
+        return false;
     }
     let lower = s.to_ascii_lowercase();
     [
@@ -236,6 +259,23 @@ mod tests {
     fn leaves_harmless_text_untouched() {
         let s = "la session est terminée proprement";
         assert_eq!(redact(s), s);
+    }
+
+    #[test]
+    fn rare_prefilter_does_not_miss_keys() {
+        for s in [
+            "api_key = valeur",
+            "APIKEY = valeur",
+            "api-key: valeur",
+            "TOKEN: valeur",
+            "SECRET = valeur",
+            "PASSWORD: valeur",
+        ] {
+            assert!(redact(s).contains("[REDACTED]"), "{s}");
+        }
+        // Aucune lettre rare : le pré-filtre doit pouvoir conclure sans scan.
+        let numeric = "0123456789 /tmp/fil_ 42 valeur=7";
+        assert_eq!(redact(numeric), numeric);
     }
 
     #[test]

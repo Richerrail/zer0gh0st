@@ -72,6 +72,19 @@ const HELP_SHORT: &str =
   Touches : Échap arrêter · F2 palette · F3 écriture · F4 shell · F5 aide
             F6 sessions · F7 relance · F8 0chan · F10 micro · Ctrl+O déplier un outil";
 
+/// Plafond defensif du tampon de streaming. Au-dela, le texte supplementaire
+/// n'est plus stocke, mais la perte est signalee dans le fil (jamais en silence).
+pub const STREAM_CAP: usize = 1_200_000;
+
+/// Cache des libellés du popup Chats, limité à la **fenêtre visible**.
+#[derive(Default)]
+pub struct ChatLabelCache {
+    /// Identité de la liste + bornes de la fenêtre : invalide le cache dès
+    /// qu'on rouvre le popup ou qu'on fait défiler.
+    key: Option<(usize, usize, usize, usize)>,
+    labels: Vec<String>,
+}
+
 pub struct App {
     pub messages: Vec<ChatMessage>,
     pub input: String,
@@ -80,6 +93,11 @@ pub struct App {
     pub should_quit: bool,
     pub streaming: bool,
     pub streaming_text: String,
+    /// Vrai quand `STREAM_CAP` a ete atteint pendant le tour courant.
+    pub stream_truncated: bool,
+    /// Caractères déjà reçus dans `streaming_text`. Évite un
+    /// `chars().count()` O(n) à chaque token streamé.
+    pub streaming_chars: usize,
     pub reasoning_text: String,
     /// Animates the banner (rainbow phase).
     pub anim_phase: u16,
@@ -151,6 +169,12 @@ pub struct App {
     pub chat_cache: std::collections::HashMap<(usize, u16, u64), Vec<Line<'static>>>,
     /// Nombre de messages au moment où le cache a été vidé pour la dernière fois.
     pub chat_cache_len: usize,
+    /// Empreintes des messages : (hash, longueur du contenu, déplié).
+    /// Évite de re-hacher tout l'historique à chaque frame.
+    pub fingerprints: Vec<Option<(u64, usize, bool)>>,
+    /// Cache du compteur de caractères de l'historique (`estimate_tokens`).
+    /// Clé : (nombre de messages, history_epoch, longueur du dernier message).
+    pub tokens_cache: std::cell::Cell<Option<(usize, u64, usize, usize)>>,
     /// Blocs de sortie d'outil rendus : (1ʳᵉ ligne, dernière ligne, index message).
     pub block_ranges: Vec<(u16, u16, usize)>,
     /// Full-screen fun mode (chat by default).
@@ -182,8 +206,6 @@ pub struct App {
     pub session_writer: Option<crate::session::TranscriptWriter>,
     /// Métadonnées de la session courante.
     pub session_meta: Option<crate::session::SessionMeta>,
-    /// Tampon du texte assistant en cours de streaming (pour Message).
-    pub session_assistant_buf: String,
     /// Id du dernier tool call proposé (pour le Finished).
     pub session_last_tool_id: String,
     /// Verrou exclusif de la session courante (brief §9).
@@ -208,6 +230,10 @@ pub struct App {
     pub live_turn_cost: f64,
     /// Estimation des tokens d'entrée au début du tour.
     pub turn_input_tokens: u64,
+    /// Génération de l'historique, incrémentée à chaque remplacement complet.
+    pub history_epoch: u64,
+    /// Génération au début du tour en cours, pour ignorer un TurnComplete périmé.
+    pub turn_epoch: u64,
     /// Estimation des tokens des schémas d'outils (ajoutée à l'input).
     pub tools_tokens: usize,
     /// Focus clavier sur la sidebar (Tab) + index du panneau sélectionné.
@@ -246,6 +272,8 @@ pub struct App {
     pub screen: Vec<String>,
     /// Si Some, affiche le pop-up d'anciennes conversations avec (liste des fichiers, index sélectionné).
     pub chats_popup: Option<(Vec<std::path::PathBuf>, usize)>,
+    /// Cache borné (~20 entrées) des libellés affichés dans le popup Chats.
+    pub chats_label_cache: std::cell::RefCell<ChatLabelCache>,
     /// Fenêtre de contexte du modèle actif (tokens).
     pub context_window: u64,
     /// L'utilisateur a forcé le contexte (/ctx) — la sonde ne l'écrase pas.
@@ -344,6 +372,8 @@ pub async fn run(
         }
     };
     let mut terminal = ratatui::init();
+    // ConPTY/console Windows : QuickEdit gèle la sortie jusqu'à une touche.
+    crate::platform::disable_quick_edit();
     // Active les confirmations interactives (brief §9). Sans ça, le moteur
     // refuse toute action destructive (retourne Cancel).
     crate::confirm::attach_ui();
@@ -387,6 +417,8 @@ pub async fn run(
         should_quit: false,
         streaming: false,
         streaming_text: String::new(),
+        stream_truncated: false,
+        streaming_chars: 0,
         reasoning_text: String::new(),
         anim_phase: 0,
         scroll: 0,
@@ -426,6 +458,8 @@ pub async fn run(
         block_ranges: Vec::new(),
         chat_cache: std::collections::HashMap::new(),
         chat_cache_len: 0,
+        fingerprints: Vec::new(),
+        tokens_cache: std::cell::Cell::new(None),
         mode: crate::fun::Mode::Chat,
         radio: crate::fun::radio::Radio::new(),
         bintime: crate::fun::bintime::BinTime::new(),
@@ -444,7 +478,6 @@ pub async fn run(
         confirm_mode: false,
         session_writer: None,
         session_meta: None,
-        session_assistant_buf: String::new(),
         session_last_tool_id: String::new(),
         session_lock: None,
         resume_notice: None,
@@ -457,6 +490,8 @@ pub async fn run(
         session_cost: 0.0,
         live_turn_cost: 0.0,
         turn_input_tokens: 0,
+        history_epoch: 0,
+        turn_epoch: 0,
         tools_tokens: 0,
         focus_sidebar: false,
         sidebar_sel: 0,
@@ -478,6 +513,7 @@ pub async fn run(
         sel_head: None,
         screen: Vec::new(),
         chats_popup: None,
+        chats_label_cache: std::cell::RefCell::new(ChatLabelCache::default()),
         context_window: ctx_win,
         ctx_manual: ctx_override.is_some(),
         tg: None,
@@ -693,6 +729,44 @@ pub async fn run(
     result
 }
 
+/// Trace de diagnostic de la boucle TUI. Activée par `ZER0_TUI_TRACE=1`.
+/// Écrit dans un fichier (stderr est le terminal, on ne peut pas y écrire).
+fn trace(msg: &str) {
+    use std::io::Write;
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        std::env::var("ZER0_TUI_TRACE")
+            .map(|v| v != "0" && !v.is_empty())
+            .unwrap_or(false)
+    });
+    if !on {
+        return;
+    }
+    let path = std::env::temp_dir().join("zer0-tui-trace.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "{:?} {msg}", std::time::SystemTime::now());
+    }
+}
+
+/// Journal toujours actif des événements lents (> seuil), pour diagnostiquer
+/// les gels sans demander de variable d'environnement. Écrit rarement.
+fn slow_log(msg: &str) {
+    use std::io::Write;
+    let path = std::env::temp_dir().join("zer0-tui-slow.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "{:?} {msg}", std::time::SystemTime::now());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn event_loop(
     terminal: &mut ratatui::DefaultTerminal,
@@ -704,13 +778,59 @@ async fn event_loop(
     let mut ticker = tokio::time::interval(Duration::from_millis(80));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // Repaint de sécurité. Le rendu est piloté par le drapeau `dirty` : si un
+    // réveil est manqué (ConPTY Windows peut ne pas rafraîchir l'écran tant
+    // qu'aucune touche n'arrive), la TUI reste figée sur l'avant-dernière
+    // image alors que l'état final est correct. Ce tick force un `draw` au
+    // moins une fois par seconde. `ratatui` ne réécrit que les cellules qui
+    // changent : au repos, le coût de sortie est nul.
+    let mut safety = tokio::time::interval(Duration::from_millis(1000));
+    safety.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    // Pendant un stream, borner le rendu. Sur Windows/ConPTY, un flux rapide
+    // peut saturer le terminal et figer l'affichage jusqu'à une touche. On
+    // démarre à 10 fps et on s'adapte : si un draw est lent, on espace encore.
+    let mut stream_frame = Duration::from_millis(if cfg!(windows) { 100 } else { 33 });
+    let mut last_draw = std::time::Instant::now();
+    let mut last_loop = std::time::Instant::now();
+
     loop {
+        let loop_gap = last_loop.elapsed();
+        // Au repos, le tick de sécurité réveille la boucle toutes les ~1 s :
+        // ce n'est pas un gel. On ne journalise que pendant un stream ou les
+        // vraies attentes longues (> 2 s).
+        if loop_gap >= Duration::from_millis(500)
+            && (app.streaming || loop_gap >= Duration::from_millis(2000))
+        {
+            slow_log(&format!(
+                "loop gap {}ms streaming={} msgs={}",
+                loop_gap.as_millis(),
+                app.streaming,
+                app.messages.len()
+            ));
+        }
+        last_loop = std::time::Instant::now();
         // Coalescence : on applique **tout** ce qui est déjà arrivé avant de
         // dessiner. Sans ça, chaque `UiEvent::Token` déclenchait un rendu complet
         // de la conversation (re-wrap + re-parse markdown de tous les messages),
         // soit O(conversation) par token.
-        while let Ok(ev) = ui_rx.try_recv() {
-            apply_ui(ev, app, ui_tx);
+        // Budget borne : la boucle doit ceder la main. Un flux de Tokens peut
+        // produire plus vite que la consommation ; sans borne, ce `while` ne
+        // se vide jamais et le `select!` en dessous n'est plus atteint. La TUI
+        // se fige entierement : plus de clavier, plus de ticker, plus de rendu.
+        let coalesce_until = std::time::Instant::now() + Duration::from_millis(4);
+        let mut coalesced = 0usize;
+        while coalesced < 512 {
+            match ui_rx.try_recv() {
+                Ok(ev) => {
+                    apply_ui(ev, app, ui_tx);
+                    coalesced += 1;
+                }
+                Err(_) => break,
+            }
+            if std::time::Instant::now() >= coalesce_until {
+                break;
+            }
         }
 
         // Rendu incrémental (brief §5) : ne dessine que si l'état a changé
@@ -723,21 +843,69 @@ async fn event_loop(
             || app.whale.is_some()
             || !app.code_exec
             || app.resume_notice.is_some();
-        if app.dirty || animating {
+        if (app.dirty || animating) && (!app.streaming || last_draw.elapsed() >= stream_frame) {
+            let t0 = std::time::Instant::now();
             terminal.draw(|f| draw(f, app))?;
+            let draw_ms = t0.elapsed().as_millis();
             app.dirty = false;
+            last_draw = std::time::Instant::now();
+            if draw_ms >= 100 {
+                slow_log(&format!(
+                    "draw {}ms coalesced={} msgs={} streaming={}",
+                    draw_ms,
+                    coalesced,
+                    app.messages.len(),
+                    app.streaming
+                ));
+            }
+            if app.streaming {
+                // Backoff adaptatif : un terminal lent reçoit moins de frames.
+                if draw_ms >= 50 {
+                    stream_frame = (stream_frame * 2).min(Duration::from_millis(250));
+                } else if draw_ms <= 10 {
+                    stream_frame = (stream_frame / 2).max(Duration::from_millis(33));
+                }
+            }
+            trace(&format!(
+                "draw {}ms coalesced={coalesced} animating={animating} msgs={} streaming={}",
+                draw_ms,
+                app.messages.len(),
+                app.streaming
+            ));
         }
 
+        trace(&format!(
+            "wait dirty={} animating={animating} streaming={}",
+            app.dirty, app.streaming
+        ));
         tokio::select! {
             maybe = input_rx.recv() => {
+                trace("wake:input");
                 if let Some(ev) = maybe {
+                    let t = std::time::Instant::now();
                     handle_input(ev, app, ui_tx);
+                    let ms = t.elapsed().as_millis();
+                    if ms >= 50 {
+                        slow_log(&format!("input {}ms", ms));
+                    }
                 }
             }
             maybe = ui_rx.recv() => {
+                trace("wake:ui");
                 if let Some(ev) = maybe {
+                    let t = std::time::Instant::now();
                     apply_ui(ev, app, ui_tx);
+                    let ms = t.elapsed().as_millis();
+                    if ms >= 50 {
+                        slow_log(&format!("apply_ui {}ms streaming={}", ms, app.streaming));
+                    }
                 }
+            }
+            _ = safety.tick() => {
+                // Repaint de sécurité : force un rendu même si `dirty` est faux.
+                // Corrige le gel « il faut appuyer sur une touche pour dégeler ».
+                trace("wake:safety");
+                app.dirty = true;
             }
             _ = ticker.tick(), if app.streaming
                 || app.mode != crate::fun::Mode::Chat
@@ -788,6 +956,7 @@ async fn event_loop(
                             &tasks,
                             Some((app.anim_phase / 6) as usize),
                         ));
+                        invalidate_fingerprint(app, idx);
                     } else {
                         app.task_view = None;
                     }
@@ -891,6 +1060,21 @@ fn system_with_tools(base: &str, tools: &[ToolSpec]) -> String {
 }
 
 fn start_turn(app: &mut App, text: String, ui_tx: &UnboundedSender<UiEvent>) {
+    // Activité de chat : réarme la veille et relance l'embedder s'il avait été
+    // arrêté après inactivité (uniquement s'il a été lancé par zer0).
+    crate::local::touch_chat_activity();
+    if crate::local::manual_embed_restart() {
+        // Linux / faible RAM : pas de relance automatique. On propose une fois.
+        if crate::local::take_embed_stopped_notice() {
+            app.messages.push(ChatMessage::notice(
+                "🧠 Embedder arrêté pour économiser la mémoire. \
+                 Tape `/embeddings start` pour le relancer, \
+                 ou `/embeddings unset` pour le désactiver.",
+            ));
+        }
+    } else {
+        crate::local::spawn_embed_restart_for_chat();
+    }
     // Effacer avant de lancer la tâche : Échap immédiatement après l'envoi
     // ne doit pas être effacé au démarrage asynchrone du tour.
     crate::cancel::clear();
@@ -928,10 +1112,13 @@ fn start_turn(app: &mut App, text: String, ui_tx: &UnboundedSender<UiEvent>) {
     app.display_mark = app.messages.len();
     app.streaming = true;
     app.streaming_text.clear();
+    app.streaming_chars = 0;
+    app.stream_truncated = false;
     app.reasoning_text.clear();
     app.auto_scroll = true;
     app.turn_input_tokens = estimate_tokens(app) as u64;
     app.live_turn_cost = 0.0;
+    app.turn_epoch = app.history_epoch;
 
     let tools: Vec<ToolSpec> = app
         .all_tools
@@ -1197,7 +1384,10 @@ fn handle_command(app: &mut App, text: &str, ui_tx: &UnboundedSender<UiEvent>) {
             app.conversation.clear();
             app.display_mark = 0;
             app.streaming_text.clear();
+            app.streaming_chars = 0;
+            app.stream_truncated = false;
             reset_message_views(app);
+            app.history_epoch = app.history_epoch.wrapping_add(1);
         }
         "/yolo" => {
             let on = match args.first().copied() {
@@ -1222,7 +1412,10 @@ fn handle_command(app: &mut App, text: &str, ui_tx: &UnboundedSender<UiEvent>) {
             app.messages.clear();
             app.display_mark = 0;
             app.streaming_text.clear();
+            app.streaming_chars = 0;
+            app.stream_truncated = false;
             reset_message_views(app);
+            app.history_epoch = app.history_epoch.wrapping_add(1);
             let _ = crate::convo::clear();
             app.messages
                 .push(ChatMessage::notice("🗂️ nouvelle conversation"));
@@ -1271,7 +1464,7 @@ fn handle_command(app: &mut App, text: &str, ui_tx: &UnboundedSender<UiEvent>) {
         "/role" => handle_role(app, &args, ui_tx),
         "/project" => handle_project(app),
         "/memory" => handle_memory(app, &args),
-        "/embeddings" => handle_embeddings(app, &args),
+        "/embed" | "/embeddings" => handle_embeddings(app, &args, ui_tx),
         "/img" => handle_img(app, &args),
         "/update" => cmd_update(app, &args, ui_tx),
         "/zer0push" => cmd_zer0push(app, &args, ui_tx),
@@ -1453,7 +1646,7 @@ fn handle_command(app: &mut App, text: &str, ui_tx: &UnboundedSender<UiEvent>) {
             let text = crate::commands::audit_tail(n).join("\n");
             app.messages.push(ChatMessage::notice(text));
         }
-        "/chats" => app.chats_popup = Some((scan_chats(), 0)),
+        "/chats" => open_chats(app),
         "/nudge" => nudge(app, ui_tx),
         "/0chan" => app.zc.toggle_on(),
         "/mic" => toggle_mic(app, ui_tx),
@@ -1824,6 +2017,7 @@ fn handle_command(app: &mut App, text: &str, ui_tx: &UnboundedSender<UiEvent>) {
              /project                   config du projet courant\n\
              /memory                    entrées + honnêteté du store\n\
              /embeddings set <p> <m>    embedder de la mémoire sémantique\n\
+             /embeddings start|stop     démarre/arrête le serveur local (alias /embed)\n\
              /remember <texte>           sauvegarde en mémoire\n\
              /recall <requête>           recherche en mémoire\n\
              /forget <id>                supprime une entrée\n\
@@ -2113,7 +2307,7 @@ fn handle_picker_key(
                 picker::Kind::Theme => apply_theme(app, &item.id),
                 picker::Kind::Maxit => {
                     if let Ok(n) = item.id.parse::<usize>() {
-                        crate::agent::turn::set_max_tool_calls(n);
+                        crate::agent::turn::set_max_iterations(n);
                         app.messages.push(ChatMessage::notice(format!(
                             "⚙ maxit = {n} itérations / {n} appels d'outils par tour (session)"
                         )));
@@ -2846,9 +3040,16 @@ fn cmd_resume(app: &mut App, args: &[&str]) {
                     .collect();
                 let n = msgs.len();
                 app.messages = msgs;
+                // Restaure le cout cumule et les metadonnees de la session
+                // reprise, sinon le montant "session" repart de zero.
+                if let Some(meta) = r.meta.clone() {
+                    app.session_cost = meta.cost_usd;
+                    app.session_meta = Some(meta);
+                }
                 app.display_mark = app.messages.len();
                 app.auto_scroll = true;
                 reset_message_views(app);
+                app.history_epoch = app.history_epoch.wrapping_add(1);
                 let reason = if r.truncated {
                     "⚠ session non terminée proprement"
                 } else {
@@ -2874,11 +3075,11 @@ fn cmd_resume(app: &mut App, args: &[&str]) {
     }
 }
 
-/// `/maxit` : budget d'appels d'outils par tour (menu de configuration).
+/// `/maxit` : nombre maximum d'itérations par tour (menu de configuration).
 fn cmd_maxit(app: &mut App, args: &[&str]) {
     if let Some(n) = args.first().and_then(|s| s.parse::<usize>().ok()) {
         let n = n.clamp(1, 128);
-        crate::agent::turn::set_max_tool_calls(n);
+        crate::agent::turn::set_max_iterations(n);
         app.messages.push(ChatMessage::notice(format!(
             "⚙ maxit = {n} itérations / {n} appels d'outils par tour (session)"
         )));
@@ -2900,7 +3101,7 @@ fn cmd_maxit(app: &mut App, args: &[&str]) {
         })
         .collect();
     app.picker = Some(picker::Picker::new(
-        "Max itérations (appels d'outils/tour)",
+        "Max itérations par tour",
         items,
         picker::Kind::Maxit,
     ));
@@ -3340,6 +3541,8 @@ pub fn cmd_0box(app: &mut App, args: &[&str], ui_tx: &UnboundedSender<UiEvent>) 
     crate::cancel::clear();
     app.streaming = true;
     app.streaming_text.clear();
+    app.streaming_chars = 0;
+    app.stream_truncated = false;
     app.auto_scroll = true;
 
     tokio::spawn(async move {
@@ -4049,6 +4252,15 @@ fn handle_kb(app: &mut App, args: &[&str], ui_tx: &UnboundedSender<UiEvent>) {
                 .messages
                 .push(ChatMessage::notice(format!("Erreur: {e}"))),
         },
+        Some("cache") => {
+            let action = args.get(1).copied();
+            match crate::commands::kb_cache(action) {
+                Ok(lines) => app.messages.push(ChatMessage::notice(lines.join("\n"))),
+                Err(e) => app
+                    .messages
+                    .push(ChatMessage::notice(format!("Erreur: {e}"))),
+            }
+        }
         Some("drop") => {
             let motif = args.get(1..).map(|a| a.join(" ")).unwrap_or_default();
             match crate::commands::kb_drop(&motif) {
@@ -4065,22 +4277,50 @@ fn handle_kb(app: &mut App, args: &[&str], ui_tx: &UnboundedSender<UiEvent>) {
                 .push(ChatMessage::notice(format!("Erreur: {e}"))),
         },
         _ => app.messages.push(ChatMessage::notice(
-            "usage: /kb [stats|search <q>|ingest [dir] [--embed]|auto|log [n]|rebuild|purge|drop <motif>]",
+            "usage: /kb [stats|search <q>|ingest [dir] [--embed]|auto|log [n]|rebuild|purge|drop <motif>|cache [stats|purge|<Mio>]]",
         )),
     }
 }
-/// `/embeddings [show|set <provider> <model>|unset]` — embedder de la mémoire.
-/// Un modèle d'embedding ne sert QUE pour `/embeddings` (pas de chat).
-fn handle_embeddings(app: &mut App, args: &[&str]) {
+/// `/embeddings [show|status|start|stop|set <provider> <model>|unset]`.
+/// Un modèle d'embedding ne sert QUE pour la mémoire/RAG (pas de chat).
+fn handle_embeddings(app: &mut App, args: &[&str], ui_tx: &UnboundedSender<UiEvent>) {
+    match args.first().copied() {
+        Some("start") | Some("on") => {
+            app.messages
+                .push(ChatMessage::notice("⏳ démarrage de l'embedder…"));
+            let ui = ui_tx.clone();
+            tokio::spawn(async move {
+                match crate::local::ensure_embed(None).await {
+                    Ok(msg) => {
+                        let _ = ui.send(UiEvent::Info(format!("🧠 {msg}")));
+                    }
+                    Err(e) => {
+                        let _ = ui.send(UiEvent::Error(format!("embedder : {e}")));
+                    }
+                }
+            });
+            return;
+        }
+        Some("stop") => {
+            let stopped = crate::local::stop_embed_if_owned();
+            app.messages.push(ChatMessage::notice(if stopped {
+                "🧠 Embedder arrêté.".to_string()
+            } else {
+                "Aucun serveur d'embedding lancé par zer0 à arrêter.".to_string()
+            }));
+            return;
+        }
+        _ => {}
+    }
     let res = match args.first().copied() {
-        None | Some("show") => Ok(crate::commands::embeddings_show()),
+        None | Some("show") | Some("status") => Ok(crate::commands::embeddings_show()),
         Some("set") => crate::commands::embeddings_set(
             args.get(1).copied().unwrap_or(""),
             args.get(2).copied().unwrap_or(""),
         ),
         Some("unset") | Some("clear") | Some("off") => crate::commands::embeddings_unset(),
         _ => Err(anyhow::anyhow!(
-            "usage: /embeddings [show|set <provider> <model>|unset]\n       \
+            "usage: /embeddings [show|status|start|stop|set <provider> <model>|unset]\n       \
              local (hors ligne, sans clé) : /embeddings set local-embed bge-m3-q8_0\n       \
              le GGUF se récupère par `zer0 kb embed fetch`"
         )),
@@ -4382,27 +4622,36 @@ fn cmd_select(problem: &str, ui_tx: &UnboundedSender<UiEvent>) {
         let _ = ui.send(UiEvent::Info(msg));
     });
 }
+/// Ouvre le popup Chats en invalidant le cache de libellés.
+fn open_chats(app: &mut App) {
+    app.chats_label_cache.borrow_mut().key = None;
+    app.chats_popup = Some((scan_chats(), 0));
+}
+
 /// Liste les fichiers de conversation (active + archives), plus récents d'abord.
 fn scan_chats() -> Vec<std::path::PathBuf> {
     let dir = config::data_dir();
-    let mut files = Vec::new();
+    // On lit les métadonnées **une seule fois** par fichier et on trie sur la
+    // valeur déjà lue. Avant, le comparateur appelait `metadata()` deux fois
+    // par comparaison : ~25 000 `stat` et > 1 s pour 1 000 sessions.
+    let mut files: Vec<(std::path::PathBuf, Option<std::time::SystemTime>)> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.filter_map(Result::ok) {
-            let path = entry.path();
-            if path.is_file() {
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                if name.starts_with("conversation") && name.ends_with(".jsonl") {
-                    files.push(path);
-                }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("conversation") && name.ends_with(".jsonl") {
+                files.push((entry.path(), meta.modified().ok()));
             }
         }
     }
-    files.sort_by(|a, b| {
-        let ma = a.metadata().and_then(|m| m.modified()).ok();
-        let mb = b.metadata().and_then(|m| m.modified()).ok();
-        mb.cmp(&ma)
-    });
-    files
+    files.sort_by_key(|(_, mtime)| std::cmp::Reverse(*mtime));
+    files.into_iter().map(|(p, _)| p).collect()
 }
 
 /// Touches du pop-up Chats. Retourne `true` s'il faut le fermer.
@@ -4440,16 +4689,18 @@ fn handle_chats_key(app: &mut App, code: KeyCode) -> bool {
 fn load_chat_session(app: &mut App, path: &std::path::Path) {
     let active = crate::convo::path();
     if path != active.as_path() {
-        if active.exists() {
-            let current = crate::convo::load(0);
-            if !current.is_empty() {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                let archive = active.with_file_name(format!("conversation_{now}.jsonl"));
-                let _ = std::fs::rename(&active, &archive);
-            }
+        // Tester la vacuité par la taille : l'ancienne version parsait **tout**
+        // l'historique actif (`convo::load(0)`) juste pour savoir s'il était vide.
+        let non_empty = std::fs::metadata(&active)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false);
+        if non_empty {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let archive = active.with_file_name(format!("conversation_{now}.jsonl"));
+            let _ = std::fs::rename(&active, &archive);
         }
         let _ = std::fs::copy(path, &active);
     }
@@ -4465,6 +4716,7 @@ fn load_chat_session(app: &mut App, path: &std::path::Path) {
     app.messages = loaded;
     app.display_mark = app.messages.len();
     reset_message_views(app);
+    app.history_epoch = app.history_epoch.wrapping_add(1);
     app.scroll = 0;
     app.auto_scroll = true;
     let name = path
@@ -4569,7 +4821,15 @@ fn handle_input(ev: Event, app: &mut App, ui_tx: &UnboundedSender<UiEvent>) {
             // moins de 50 ms (frappe rapide, `tmux send-keys`, script, presse-
             // papier) et étaient perdues — « deepseek » devenait « depsek »,
             // « allé » devenait « alé ».
-            if cfg!(windows) {
+            // En saisie de chat (aucun modal), les caractères ne sont jamais
+            // dédupliqués : deux lettres identiques tapées vite sont légitimes
+            // (« llama » → « lama », « deepseek » → « depsek »). La dédup reste
+            // active pour les modaux (picker/wizard) et les touches spéciales.
+            let char_in_chat = matches!(code, KeyCode::Char(_))
+                && app.picker.is_none()
+                && app.wizard.is_none()
+                && app.provider_add.is_none();
+            if cfg!(windows) && !char_in_chat {
                 if let Some((last_code, last_mods, last_time)) = app.last_key_event {
                     if last_code == code
                         && last_mods == mods
@@ -5292,7 +5552,7 @@ fn handle_input(ev: Event, app: &mut App, ui_tx: &UnboundedSender<UiEvent>) {
             KeyCode::F(5) => handle_command(app, "/help", ui_tx),
             KeyCode::F(8) => app.zc.toggle_on(),
             KeyCode::F(10) => toggle_mic(app, ui_tx),
-            KeyCode::F(6) => app.chats_popup = Some((scan_chats(), 0)),
+            KeyCode::F(6) => open_chats(app),
             KeyCode::F(7) => nudge(app, ui_tx),
             KeyCode::Up => history_up(app),
             KeyCode::Down => history_down(app),
@@ -5349,14 +5609,17 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
                 app.zc.state = crate::zerochan::State::Speaking;
             }
             // Defensive cap; the client already bounds the stream.
-            if app.streaming_text.len() < 1_200_000 {
+            if app.streaming_text.len() < STREAM_CAP {
                 app.streaming_text.push_str(&t);
-            }
-            if app.session_assistant_buf.len() < 1_200_000 {
-                app.session_assistant_buf.push_str(&t);
+                app.streaming_chars += t.chars().count();
+            } else if !app.stream_truncated {
+                // Ne jamais jeter du texte en silence : la perte doit se voir.
+                app.stream_truncated = true;
+                app.streaming_text
+                    .push_str("\n[stream tronque : plafond de 1,2 M caracteres atteint]");
             }
             if let Some((prompt_price, completion_price)) = app.model_pricing {
-                let output_tokens = (app.streaming_text.chars().count() / 4) as f64;
+                let output_tokens = (app.streaming_chars / 4) as f64;
                 app.live_turn_cost =
                     app.turn_input_tokens as f64 * prompt_price + output_tokens * completion_price;
             }
@@ -5467,7 +5730,7 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
         UiEvent::ModelPricing { prompt, completion } => {
             app.model_pricing = Some((prompt, completion));
             if app.streaming {
-                let output_tokens = (app.streaming_text.chars().count() / 4) as f64;
+                let output_tokens = (app.streaming_chars / 4) as f64;
                 app.live_turn_cost =
                     app.turn_input_tokens as f64 * prompt + output_tokens * completion;
             }
@@ -5486,6 +5749,9 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
             crate::session::log_usage(&model, input, output, cost);
             app.usage_logged_turn = true;
             app.session_cost += cost;
+            // Persiste le total : sans cela, `--continue` repartait de zero et
+            // le montant "session" ne cumulait plus d'une session a l'autre.
+            persist_session_cost(app, cost);
             app.live_turn_cost = 0.0;
             app.messages.push(ChatMessage::notice(format!(
                 "🪙 usage · in {input} · out {output} · cache {cached} · ${cost:.4} (session ${:.4})",
@@ -5495,16 +5761,17 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
         UiEvent::ToolResult(r) => {
             let first = r.lines().next().unwrap_or("").to_string();
             // Passe la dernière carte « ◐ en cours » à « ● terminé ».
-            if let Some(m) = app.messages.iter_mut().rev().find(|m| {
+            if let Some(idx) = app.messages.iter().rposition(|m| {
                 m.role == "notice"
                     && m.content
                         .as_deref()
                         .map(|c| c.contains("◐ en cours"))
                         .unwrap_or(false)
             }) {
-                if let Some(c) = m.content.as_mut() {
+                if let Some(c) = app.messages[idx].content.as_mut() {
                     *c = c.replace("◐ en cours", "● terminé");
                 }
+                invalidate_fingerprint(app, idx);
             }
             app.messages
                 .push(ChatMessage::notice(format!("● → {first}")));
@@ -5526,44 +5793,67 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
         }
         UiEvent::TurnComplete(full) => {
             crate::sound::event(crate::sound::Event::Done);
-            // Persiste la réponse assistant (tampon de streaming) puis vide.
-            let assistant_text = std::mem::take(&mut app.session_assistant_buf);
+            // Persiste la réponse assistant. Le tampon d'affichage est le seul
+            // tampon du tour : on le transfère au lieu d'en maintenir un second.
+            let mut assistant_text = std::mem::take(&mut app.streaming_text);
+            // Le tampon d'affichage peut etre vide (plafond atteint, tour
+            // interrompu, ou `Error` juste avant). On retombe sur le dernier
+            // message assistant de `full`, source de verite du tour.
+            if assistant_text.trim().is_empty() {
+                if let Some(last) = full.iter().rev().find(|m| m.role == "assistant") {
+                    if let Some(c) = last.content.as_deref() {
+                        assistant_text = c.to_string();
+                    }
+                }
+            }
+            if assistant_text.trim().is_empty() {
+                // Toujours vide : le dire, plutot que de perdre le tour en silence.
+                app.messages.push(ChatMessage::notice(
+                    "⚠ reponse du modele vide (aucun contenu recu) — tour non persiste",
+                ));
+            }
             persist_message(app, "assistant", &assistant_text);
             let base = app.conversation.len();
-            // Les cartes d'outils sont indexées par position dans `app.messages`.
-            // Le `truncate` ci-dessous supprime tout ce qui a été poussé pendant
-            // le tour (cartes, notices, `Info`) : sans remap, les clés pointent
-            // sur d'autres messages et les cartes disparaissent ou s'affichent
-            // au mauvais endroit. On les décale vers la nouvelle base.
-            let new_base = app.display_mark;
-            // Cartes du tour en cours : on les conserve et on les réinsère
-            // après le `truncate`, sinon le transcript du tour disparaît et
-            // seule la réponse finale reste visible.
-            let mut kept_cards: Vec<(usize, cards::ToolCard)> = app
-                .card_by_msg
-                .drain()
-                .filter(|(k, _)| *k >= new_base)
-                .collect();
-            kept_cards.sort_by_key(|(k, _)| *k);
-            let mut remapped: std::collections::HashMap<usize, cards::ToolCard> = app
-                .card_by_msg
-                .drain()
-                .filter(|(k, _)| *k < new_base)
-                .collect();
-            app.messages.truncate(new_base);
-            // Réinsertion des cartes du tour, dans l'ordre d'origine.
-            for (_, card) in kept_cards {
-                let idx = app.messages.len();
-                app.messages
-                    .push(ChatMessage::notice(cards::card_notice_text(&card)));
-                remapped.insert(idx, card);
+            let compacted_during_turn = app.history_epoch != app.turn_epoch;
+            if !compacted_during_turn {
+                // Les cartes d'outils sont indexées par position dans
+                // `app.messages`. Le `truncate` supprime ce qui a été poussé
+                // pendant le tour. On sépare les cartes à conserver (avant la
+                // nouvelle base) de celles du tour, réinsérées après.
+                let new_base = app.display_mark;
+                let mut kept_cards: Vec<(usize, cards::ToolCard)> = Vec::new();
+                let mut remapped: std::collections::HashMap<usize, cards::ToolCard> =
+                    std::collections::HashMap::new();
+                for (k, card) in app.card_by_msg.drain() {
+                    if k >= new_base {
+                        kept_cards.push((k, card));
+                    } else {
+                        remapped.insert(k, card);
+                    }
+                }
+                kept_cards.sort_by_key(|(k, _)| *k);
+                app.messages.truncate(new_base);
+                for (_, card) in kept_cards {
+                    let idx = app.messages.len();
+                    app.messages
+                        .push(ChatMessage::notice(cards::card_notice_text(&card)));
+                    remapped.insert(idx, card);
+                }
+                app.card_by_msg = remapped;
+            } else {
+                // Compaction pendant le tour : les positions changent. On vide
+                // les cartes pour éviter des clés périmées.
+                app.card_by_msg.clear();
             }
-            app.card_by_msg = remapped;
             for m in full.iter().skip(base) {
                 app.messages.push(m.clone());
                 let _ = crate::convo::append(m);
             }
             app.conversation = full;
+            app.turn_epoch = app.history_epoch;
+            // Les messages affichés viennent d'être remplacés : les empreintes
+            // indexées par position ne sont plus fiables.
+            app.fingerprints.clear();
             // Log d'usage : réel si le provider l'a fourni (UiEvent::Usage),
             // sinon estimation (fallback) — une seule fois par tour.
             if !app.usage_logged_turn {
@@ -5581,6 +5871,7 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
                     })
                     .unwrap_or(0.0);
                 app.session_cost += cost;
+                persist_session_cost(app, cost);
                 crate::session::log_usage(&model, input_tokens, output_tokens, cost);
             }
             app.usage_logged_turn = false;
@@ -5593,6 +5884,8 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
             }
             app.streaming = false;
             app.streaming_text.clear();
+            app.streaming_chars = 0;
+            app.stream_truncated = false;
             app.reasoning_text.clear();
             // Le tour est fini : on recolle en bas pour que la réponse finale
             // (souvent poussée hors écran par les cartes d'outils) soit visible.
@@ -5617,6 +5910,7 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
                 ChatMessage::notice(format!("📝 historique compacté → {n} message(s)")),
             );
             reset_message_views(app);
+            app.history_epoch = app.history_epoch.wrapping_add(1);
             app.display_mark = app.messages.len();
             app.auto_scroll = true;
         }
@@ -5627,6 +5921,8 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
                 .push(ChatMessage::notice(format!("⚠ erreur: {e}")));
             app.streaming = false;
             app.streaming_text.clear();
+            app.streaming_chars = 0;
+            app.stream_truncated = false;
             app.reasoning_text.clear();
         }
         UiEvent::Info(t) => app.messages.push(ChatMessage::notice(t)),
@@ -5648,6 +5944,8 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
             // (`/stop` répondait « Rien à interrompre. ») et le restait après.
             app.streaming = false;
             app.streaming_text.clear();
+            app.streaming_chars = 0;
+            app.stream_truncated = false;
             if cancelled {
                 crate::sound::event(crate::sound::Event::Error);
             }
@@ -5743,6 +6041,23 @@ fn persist_tool_finished(app: &mut App, first_line: &str) {
 }
 
 /// Persiste un message (user/assistant) et met à jour le compteur.
+/// Ecrit le cout cumule dans `meta.json` (best-effort).
+///
+/// Sans cet appel, `session_cost` vit uniquement en memoire : a la reprise
+/// (`--continue`) le total repartait de zero et le montant de session ne
+/// cumulait plus.
+fn persist_session_cost(app: &mut App, delta: f64) {
+    if delta <= 0.0 {
+        return;
+    }
+    if let Some(m) = app.session_meta.as_mut() {
+        m.cost_usd += delta;
+        m.updated_at = crate::session::now_rfc3339();
+        let meta = m.clone();
+        crate::session::save_meta(&meta);
+    }
+}
+
 fn persist_message(app: &mut App, role: &str, content: &str) {
     if content.trim().is_empty() {
         return;
@@ -5878,7 +6193,7 @@ fn draw(f: &mut Frame, app: &mut App) {
                     } else {
                         "~$--".to_string()
                     };
-                    let live_tokens = estimate_tokens(app) + app.streaming_text.chars().count() / 4;
+                    let live_tokens = estimate_tokens(app) + app.streaming_chars / 4;
                     let side_info = sidebar::SidebarInfo {
                         provider,
                         provider_usage: format!("{live_tokens} tok · {cost_label} session"),
@@ -6442,6 +6757,36 @@ fn fmt_time(secs: u64) -> String {
 }
 
 /// Pop-up de gestion des sessions (F6).
+/// Libellé affiché pour une session dans le popup Chats.
+fn chat_label(p: &std::path::Path) -> String {
+    let name = p.file_name().unwrap_or_default().to_string_lossy();
+    if name == "conversation.jsonl" {
+        "● Session active".to_string()
+    } else {
+        let ts = name
+            .trim_start_matches("conversation_")
+            .trim_end_matches(".jsonl");
+        match ts.parse::<u64>() {
+            Ok(t) => format!("🕒 {}", fmt_time(t)),
+            Err(_) => format!("📁 {ts}"),
+        }
+    }
+}
+
+/// Fenêtre visible du popup Chats : ne rend que les lignes affichables.
+fn chat_window(total: usize, selected: usize, height: usize) -> (usize, usize) {
+    if total == 0 || height == 0 {
+        return (0, 0);
+    }
+    let selected = selected.min(total - 1);
+    let start = if total <= height {
+        0
+    } else {
+        selected.saturating_sub(height / 2).min(total - height)
+    };
+    (start, (start + height).min(total))
+}
+
 fn draw_chats_popup(f: &mut Frame, area: Rect, app: &App) {
     let Some((files, selected)) = &app.chats_popup else {
         return;
@@ -6455,23 +6800,22 @@ fn draw_chats_popup(f: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(theme::dim()),
         )));
     } else {
-        for (i, p) in files.iter().enumerate() {
-            let name = p
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string();
-            let label = if name == "conversation.jsonl" {
-                "● Session active".to_string()
-            } else {
-                let ts = name
-                    .trim_start_matches("conversation_")
-                    .trim_end_matches(".jsonl");
-                match ts.parse::<u64>() {
-                    Ok(t) => format!("🕒 {}", fmt_time(t)),
-                    Err(_) => format!("📁 {ts}"),
-                }
-            };
+        // Ne rendre que la fenêtre visible : l'ancienne version construisait
+        // une ligne par session à chaque frame, même hors écran.
+        let inner_h = rect.height.saturating_sub(2) as usize;
+        let (start, end) = chat_window(files.len(), *selected, inner_h);
+        let key = (files.as_ptr() as usize, files.len(), start, end);
+        let mut cache = app.chats_label_cache.borrow_mut();
+        if cache.key != Some(key) {
+            cache.labels.clear();
+            cache.labels.reserve(end - start);
+            for p in files.iter().skip(start).take(end - start) {
+                cache.labels.push(chat_label(p));
+            }
+            cache.key = Some(key);
+        }
+        for (offset, label) in cache.labels.iter().enumerate() {
+            let i = start + offset;
             let style = if i == *selected {
                 Style::default()
                     .fg(theme::selection_fg())
@@ -6683,6 +7027,11 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) {
         app.chat_cache.clear();
         app.chat_cache_len = app.messages.len();
     }
+    // Les empreintes sont indexées par position : un changement de longueur
+    // invalide tout le vecteur (les indices peuvent être réutilisés).
+    if app.fingerprints.len() != app.messages.len() {
+        app.fingerprints.clear();
+    }
 
     app.block_ranges.clear();
     {
@@ -6693,11 +7042,12 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) {
             chat_cache,
             block_ranges,
             card_by_msg,
+            fingerprints,
             ..
         } = app;
         for (mi, m) in messages.iter().enumerate() {
             let text = m.content.clone().unwrap_or_default();
-            let key = (mi, width, fingerprint(m));
+            let key = (mi, width, fingerprint_cached(fingerprints, mi, m));
             let start = lines.len();
 
             // Carte colorée de tool call : on rend le corps wrappé coloré
@@ -6752,23 +7102,32 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) {
     }
 
     if app.streaming {
+        // Le texte live peut grossir jusqu'à 1,2 Mo. On n'en rend que la fin :
+        // le texte complet reste dans le buffer pour la persistance et le
+        // message final, mais la boucle UI ne re-découpe pas tout à chaque frame.
         if !app.reasoning_text.is_empty() {
-            push_block(
-                &mut lines,
-                " ··· ",
-                theme::dim(),
-                &app.reasoning_text,
-                w,
-                None,
-                true,
-            );
+            let reasoning = text_tail(&app.reasoning_text, LIVE_RENDER_BYTES);
+            if reasoning.len() < app.reasoning_text.len() {
+                lines.push(Line::from(Span::styled(
+                    "  … (début du raisonnement masqué à l'écran)",
+                    Style::default().fg(theme::dim()),
+                )));
+            }
+            push_block(&mut lines, " ··· ", theme::dim(), reasoning, w, None, true);
         }
-        let text = if app.streaming_text.is_empty() {
-            "…".to_string()
+        let full = app.streaming_text.as_str();
+        let text = if full.is_empty() {
+            "…"
         } else {
-            app.streaming_text.clone()
+            text_tail(full, LIVE_RENDER_BYTES)
         };
-        push_block(&mut lines, " 🖳 ", theme::accent(), &text, w, None, false);
+        if text.len() < full.len() {
+            lines.push(Line::from(Span::styled(
+                "  … (début du stream masqué à l'écran)",
+                Style::default().fg(theme::dim()),
+            )));
+        }
+        push_block(&mut lines, " 🖳 ", theme::accent(), text, w, None, false);
     }
 
     let inner_h = area.height as usize;
@@ -6807,6 +7166,35 @@ fn fingerprint(m: &ChatMessage) -> u64 {
     h
 }
 
+/// Empreinte d'un message, calculée une seule fois tant que le contenu et
+/// l'état déplié ne changent pas.
+fn fingerprint_cached(
+    cache: &mut Vec<Option<(u64, usize, bool)>>,
+    idx: usize,
+    m: &ChatMessage,
+) -> u64 {
+    let len = m.content.as_ref().map_or(0, |c| c.len());
+    if idx >= cache.len() {
+        cache.resize(idx + 1, None);
+    }
+    if let Some((hash, cached_len, cached_expanded)) = cache[idx] {
+        if cached_len == len && cached_expanded == m.expanded {
+            return hash;
+        }
+    }
+    let hash = fingerprint(m);
+    cache[idx] = Some((hash, len, m.expanded));
+    hash
+}
+
+/// Invalide l'empreinte d'un message modifié en place **à longueur constante**
+/// (animation des tâches, passage « en cours » → « terminé »).
+fn invalidate_fingerprint(app: &mut App, idx: usize) {
+    if let Some(slot) = app.fingerprints.get_mut(idx) {
+        *slot = None;
+    }
+}
+
 /// Index du message dépliable dont le bloc occupe `line` dans le fil.
 fn block_at(ranges: &[(u16, u16, usize)], line: u16) -> Option<usize> {
     ranges
@@ -6816,10 +7204,48 @@ fn block_at(ranges: &[(u16, u16, usize)], line: u16) -> Option<usize> {
 }
 
 /// Ctrl+O : déplie/replie le **dernier** bloc de sortie d'outil.
+// 0ass : repli portable (corps d'origine, inchangé) — utilisé si le chemin
+// assembleur n'est pas pris (autre architecture, build portable).
+#[cfg(not(target_arch = "x86_64"))]
 fn toggle_last_tool_block(app: &mut App) {
     if let Some(i) = app.messages.iter().rposition(|m| m.role == "tool") {
         app.messages[i].expanded = !app.messages[i].expanded;
     }
+}
+
+// 0ass : implémentation assembleur (x86_64), générée et mesurée.
+#[cfg(target_arch = "x86_64")]
+#[allow(improper_ctypes_definitions)]
+#[unsafe(naked)]
+extern "C" fn toggle_last_tool_block_0ass_asm(app: &mut App) {
+    core::arch::naked_asm!(
+        "	movq	648(%rcx), %rax",
+        "	testq	%rax, %rax",
+        "	je	_0ass_toggle_last_tool_block_0ass_asm_BB613_6",
+        "	movq	640(%rcx), %rcx",
+        "	shlq	$7, %rax",
+        "	jmp	_0ass_toggle_last_tool_block_0ass_asm_BB613_2",
+        "	.p2align	4",
+        "_0ass_toggle_last_tool_block_0ass_asm_BB613_4:",
+        "	addq	$-128, %rax",
+        "	je	_0ass_toggle_last_tool_block_0ass_asm_BB613_6",
+        "_0ass_toggle_last_tool_block_0ass_asm_BB613_2:",
+        "	cmpq	$4, -112(%rcx,%rax)",
+        "	jne	_0ass_toggle_last_tool_block_0ass_asm_BB613_4",
+        "	movq	-120(%rcx,%rax), %rdx",
+        "	cmpl	$1819242356, (%rdx)",
+        "	jne	_0ass_toggle_last_tool_block_0ass_asm_BB613_4",
+        "	xorb	$1, -8(%rcx,%rax)",
+        "_0ass_toggle_last_tool_block_0ass_asm_BB613_6:",
+        "	retq",
+        options(att_syntax),
+    );
+}
+
+// 0ass : wrapper — signature publique inchangée, le reste du programme compile.
+#[cfg(target_arch = "x86_64")]
+fn toggle_last_tool_block(app: &mut App) {
+    toggle_last_tool_block_0ass_asm(app)
 }
 
 /// Résumé compact (une ligne) d'un appel d'outil : on n'affiche **jamais** tout
@@ -7200,7 +7626,9 @@ fn draw_input(f: &mut Frame, area: Rect, app: &App) {
     }
     f.render_widget(Paragraph::new(lines), area);
 
-    if !app.streaming && area.height > 0 {
+    // Le curseur reste visible pendant une generation : l'utilisateur doit
+    // pouvoir ecrire et voir ou il en est sans attendre la fin du tour.
+    if area.height > 0 {
         let row = crow.saturating_sub(start) as u16;
         let x = (area.x + pad as u16 + ccol as u16).min(area.x + area.width.saturating_sub(1));
         let y = area.y + row;
@@ -7736,21 +8164,57 @@ fn draw_footer_legacy(f: &mut Frame, area: Rect, app: &mut App) {
 fn reset_message_views(app: &mut App) {
     app.chat_cache.clear();
     app.chat_cache_len = usize::MAX;
+    app.fingerprints.clear();
     app.card_by_msg.clear();
     app.block_ranges.clear();
 }
 
 #[allow(dead_code)]
 fn estimate_tokens(app: &App) -> usize {
+    // Le calcul parcourt tout l'historique : il est fait plusieurs fois par
+    // frame (sidebar, statut). On mémorise le total de caractères jusqu'à ce
+    // que l'historique change (nombre de messages, epoch ou dernier message).
+    let last_len = app
+        .messages
+        .last()
+        .and_then(|m| m.content.as_ref())
+        .map_or(0, |c| c.len());
+    let key = (app.messages.len(), app.history_epoch, last_len);
+    let msgs = match app.tokens_cache.get() {
+        Some((len, epoch, last, chars)) if (len, epoch, last) == key => chars,
+        _ => {
+            let chars: usize = app
+                .messages
+                .iter()
+                .filter_map(|m| m.content.as_ref())
+                .map(|c| c.chars().count())
+                .sum();
+            app.tokens_cache.set(Some((key.0, key.1, key.2, chars)));
+            chars
+        }
+    };
     // Inclut le prompt système + les schémas d'outils (sinon l'input est sous-compté).
     let sys: usize = app.system.chars().count();
-    let msgs: usize = app
-        .messages
-        .iter()
-        .filter_map(|m| m.content.as_ref())
-        .map(|c| c.chars().count())
-        .sum();
     (sys + msgs) / 4 + app.tools_tokens
+}
+
+/// Taille maximale du texte live (stream/raisonnement) rendu par frame.
+/// Le buffer complet est conservé pour la persistance et le message final.
+/// On rend **tout** le stream autorisé (`STREAM_CAP`) : sinon, au-delà du
+/// plafond, le début de la réponse était remplacé à l'écran par « début du
+/// stream masqué », ce qui donnait l'impression que le chat s'effaçait.
+const LIVE_RENDER_BYTES: usize = STREAM_CAP;
+
+/// Dernier segment UTF-8 de `s` ne dépassant pas `max` octets.
+fn text_tail(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut start = s.len() - max;
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
 }
 
 /// Largeur en colonnes d'un texte (emoji = 2, combinants = 0).
@@ -7891,6 +8355,8 @@ mod tests {
             should_quit: false,
             streaming: false,
             streaming_text: String::new(),
+            stream_truncated: false,
+            streaming_chars: 0,
             reasoning_text: String::new(),
             anim_phase: 0,
             scroll: 0,
@@ -7933,6 +8399,7 @@ mod tests {
             block_ranges: vec![],
             chat_cache: std::collections::HashMap::new(),
             chat_cache_len: 0,
+            fingerprints: Vec::new(),
             mode: crate::fun::Mode::Chat,
             radio: crate::fun::radio::Radio::new(),
             bintime: crate::fun::bintime::BinTime::new(),
@@ -7961,6 +8428,7 @@ mod tests {
             sel_head: None,
             screen: vec![],
             chats_popup: None,
+            chats_label_cache: std::cell::RefCell::new(ChatLabelCache::default()),
             context_window: 0,
             ctx_manual: false,
             tg: None,
@@ -7975,7 +8443,6 @@ mod tests {
             confirm_mode: false,
             session_writer: None,
             session_meta: None,
-            session_assistant_buf: String::new(),
             session_last_tool_id: String::new(),
             session_lock: None,
             resume_notice: None,
@@ -7988,9 +8455,12 @@ mod tests {
             session_cost: 0.0,
             live_turn_cost: 0.0,
             turn_input_tokens: 0,
+            history_epoch: 0,
+            turn_epoch: 0,
             tools_tokens: 0,
             focus_sidebar: false,
             sidebar_sel: 0,
+            tokens_cache: std::cell::Cell::new(None),
         }
     }
 
@@ -8066,14 +8536,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(windows))]
     fn fast_repeated_keys_are_not_dropped() {
-        // Régression : la déduplication des `Press` (< 50 ms) s'appliquait à
-        // toutes les plateformes et perdait la moitié des lettres doublées
-        // (« deepseek » → « depsek », « llama » → « lama »).
-        //
-        // Sous Windows la dédup reste active (ConPTY rejoue des `Press`) :
-        // ce test n'y a donc pas de sens — c'est le comportement voulu là-bas.
+        // Régression : la déduplication des `Press` (< 50 ms) perdait la moitié
+        // des lettres doublées (« deepseek » → « depsek », « llama » → « lama »).
+        // Les caractères saisis dans la barre de chat ne sont plus dédupliqués.
         let mut app = test_app();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         for ch in "deepseek".chars() {
@@ -8087,6 +8553,20 @@ mod tests {
             );
         }
         assert_eq!(app.input, "deepseek");
+
+        app.input.clear();
+        app.cursor = 0;
+        for ch in "llama".chars() {
+            handle_input(
+                Event::Key(crossterm::event::KeyEvent::new(
+                    KeyCode::Char(ch),
+                    KeyModifiers::NONE,
+                )),
+                &mut app,
+                &tx,
+            );
+        }
+        assert_eq!(app.input, "llama");
     }
 
     #[test]
@@ -8593,6 +9073,8 @@ mod tests {
         app.streaming = true;
 
         super::handle_ui(UiEvent::Token("abcd".into()), &mut app);
+        assert_eq!(app.streaming_chars, 4);
+        assert_eq!(app.streaming_text, "abcd");
         // 1 000 tokens d'entrée + 1 token de sortie estimé.
         assert!((app.live_turn_cost - 0.001002).abs() < 1e-9);
 
@@ -8608,6 +9090,142 @@ mod tests {
         assert!((app.session_cost - 0.0011).abs() < 1e-9);
         assert_eq!(app.live_turn_cost, 0.0);
         assert!(app.usage_logged_turn);
+    }
+
+    /// Bug corrige : `session_cost` doit se cumuler dans `meta.json`, sinon
+    /// la reprise repart de zero et le montant "session" ne cumule plus.
+    #[test]
+    fn usage_cost_is_persisted_to_session_meta() {
+        let mut app = test_app();
+        let mut meta = crate::session::SessionMeta {
+            schema_version: 1,
+            id: "sess_test_cost".into(),
+            created_at: "t".into(),
+            updated_at: "t".into(),
+            ended_at: None,
+            end_reason: crate::session::EndReason::Clean,
+            workspace: "w".into(),
+            branch: String::new(),
+            user: "u".into(),
+            safe_mode: false,
+            model: "m".into(),
+            tool_call_count: 0,
+            message_count: 0,
+            bytes_transcript: 0,
+            cost_usd: 0.0,
+            tags: vec![],
+        };
+        super::persist_session_cost(&mut app, 0.5);
+        // Pas de meta attachee : appels sans effet, pas de panique.
+        assert_eq!(app.session_cost, 0.0);
+
+        app.session_meta = Some(meta.clone());
+        super::persist_session_cost(&mut app, 0.25);
+        meta = app.session_meta.clone().unwrap();
+        assert!((meta.cost_usd - 0.25).abs() < 1e-12);
+
+        super::persist_session_cost(&mut app, 0.25);
+        meta = app.session_meta.clone().unwrap();
+        assert!(
+            (meta.cost_usd - 0.5).abs() < 1e-12,
+            "le cout doit s'accumuler, pas s'ecraser : {}",
+            meta.cost_usd
+        );
+
+        // Un delta nul ou negatif ne doit rien changer.
+        super::persist_session_cost(&mut app, 0.0);
+        meta = app.session_meta.clone().unwrap();
+        assert!((meta.cost_usd - 0.5).abs() < 1e-12);
+    }
+
+    /// Bug corrige : au-dela de `STREAM_CAP`, le texte n'est plus stocke mais
+    /// la troncature doit etre SIGNALEE, jamais silencieuse.
+    #[test]
+    fn overflow_past_stream_cap_is_not_silent() {
+        let mut app = test_app();
+        app.model_pricing = Some((0.0, 0.0));
+        app.streaming_text = "a".repeat(super::STREAM_CAP);
+        super::handle_ui(UiEvent::Token("cache".into()), &mut app);
+        assert!(app.stream_truncated, "le drapeau de troncature doit lever");
+        assert!(
+            app.streaming_text.contains("stream tronque"),
+            "la perte doit etre visible dans le texte"
+        );
+        // Un second depassement n'ajoute pas une deuxieme marque.
+        let before = app.streaming_text.len();
+        super::handle_ui(UiEvent::Token("encore".into()), &mut app);
+        assert_eq!(app.streaming_text.len(), before);
+    }
+
+    /// Bug corrige : un tour dont le tampon est vide ne doit pas produire une
+    /// carte `assistant` muette — on retombe sur `full`.
+    #[test]
+    fn empty_stream_falls_back_to_full_history() {
+        let mut app = test_app();
+        app.streaming = true;
+        app.streaming_text.clear();
+        let full = vec![crate::agent::history::ChatMessage::assistant(
+            "texte venu de full".to_string(),
+            vec![],
+        )];
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        super::apply_ui(UiEvent::TurnComplete(full), &mut app, &tx);
+        let assistant = app
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "assistant")
+            .expect("un message assistant doit etre present");
+        assert_eq!(
+            assistant.content.as_deref(),
+            Some("texte venu de full"),
+            "le tampon vide doit etre rattrape par `full`"
+        );
+    }
+
+    #[test]
+    fn streaming_chars_matches_unicode_text() {
+        let mut app = test_app();
+        app.model_pricing = Some((0.0, 0.0));
+        for part in ["aé", "🦀", "xyz"] {
+            super::handle_ui(UiEvent::Token(part.into()), &mut app);
+        }
+        assert_eq!(app.streaming_chars, app.streaming_text.chars().count());
+        assert_eq!(app.streaming_chars, 6);
+    }
+
+    #[test]
+    fn error_clears_streaming_text_and_counter() {
+        let mut app = test_app();
+        app.model_pricing = Some((0.0, 0.0));
+        super::handle_ui(UiEvent::Token("abc".into()), &mut app);
+        assert_eq!(app.streaming_chars, 3);
+        super::handle_ui(UiEvent::Error("boom".into()), &mut app);
+        assert!(app.streaming_text.is_empty());
+        assert_eq!(app.streaming_chars, 0);
+    }
+
+    #[test]
+    fn fingerprint_cache_tracks_expanded_and_needs_invalidation_on_same_len() {
+        let mut cache = Vec::new();
+        let m = ChatMessage::user("abcd");
+        let h1 = super::fingerprint_cached(&mut cache, 0, &m);
+        assert_eq!(h1, super::fingerprint_cached(&mut cache, 0, &m));
+
+        let mut expanded = m.clone();
+        expanded.expanded = true;
+        let h2 = super::fingerprint_cached(&mut cache, 0, &expanded);
+        assert_ne!(h1, h2);
+
+        // Même longueur, contenu différent : sans invalidation explicite, le
+        // cache ne peut pas le détecter (même état `expanded`).
+        let mut same_len = ChatMessage::user("abce");
+        same_len.expanded = true;
+        let h3 = super::fingerprint_cached(&mut cache, 0, &same_len);
+        assert_eq!(h3, h2);
+        cache[0] = None;
+        let h4 = super::fingerprint_cached(&mut cache, 0, &same_len);
+        assert_ne!(h3, h4);
     }
 
     #[test]
@@ -8630,5 +9248,32 @@ mod tests {
                 s.len()
             );
         }
+    }
+
+    #[test]
+    fn chat_window_garde_la_selection_visible() {
+        assert_eq!(super::chat_window(0, 0, 20), (0, 0));
+        assert_eq!(super::chat_window(10, 5, 20), (0, 10));
+
+        let (s, e) = super::chat_window(1000, 500, 20);
+        assert!(s <= 500 && 500 < e);
+        assert_eq!(e - s, 20);
+
+        let (s, e) = super::chat_window(1000, 999, 20);
+        assert_eq!(e, 1000);
+        assert_eq!(e - s, 20);
+
+        assert_eq!(super::chat_window(1000, 0, 20), (0, 20));
+    }
+
+    #[test]
+    fn chat_label_identifies_active_and_archives() {
+        use std::path::Path;
+        assert_eq!(
+            super::chat_label(Path::new("conversation.jsonl")),
+            "● Session active"
+        );
+        assert!(super::chat_label(Path::new("conversation_1700000000.jsonl")).starts_with('🕒'));
+        assert!(super::chat_label(Path::new("conversation_abc.jsonl")).starts_with('📁'));
     }
 }

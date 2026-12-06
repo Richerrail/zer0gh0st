@@ -221,7 +221,9 @@ macro_rules! register {
         pub extern "C" fn zer0fun_module_meta() -> *mut std::ffi::c_char {
             let meta = <$module as $crate::FunModule>::meta();
             let json = serde_json::to_string(&meta).unwrap_or_default();
-            std::ffi::CString::new(json).unwrap().into_raw()
+            // Aucun octet nul attendu, mais `new` peut echouer : on rend
+            // une chaine vide plutot que de paniquer a travers la frontiere FFI.
+            std::ffi::CString::new(json).unwrap_or_default().into_raw()
         }
 
         /// Libère une chaîne de métadonnées.

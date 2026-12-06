@@ -142,6 +142,8 @@ pub const TREE: &[Node] = &[
             n("recall", "/recall "),
             n("forget", "/forget "),
             n("embedder", "/embeddings"),
+            n("embedder (alias)", "/embed"),
+            n("embedder start/stop", "/embeddings start"),
             n("set embedder", "/embeddings set "),
         ],
     ),

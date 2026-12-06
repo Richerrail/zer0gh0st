@@ -116,7 +116,7 @@ impl FunRegistry {
 
     /// Recharge un module.
     pub fn reload_module(&mut self, name: &str) -> Result<()> {
-        let path = self.modules_dir.join(format!("{}.so", name));
+        let path = super::lib_ext::module_path(&self.modules_dir, name);
 
         // Introuvable sous `<name>.so` : on cherche un .so dont le meta.name
         // correspond (tolère les noms de fichiers `zer0fun_<name>.so`).
@@ -127,7 +127,7 @@ impl FunRegistry {
             if let Ok(rd) = std::fs::read_dir(&self.modules_dir) {
                 for e in rd.flatten() {
                     let p = e.path();
-                    if p.extension().map(|x| x == "so").unwrap_or(false) {
+                    if super::lib_ext::is_module_library(&p) {
                         if let Ok(m) = LoadedModule::load(&p, self.verify_signatures) {
                             if m.meta.name == name {
                                 found = Some(p);

@@ -4091,7 +4091,7 @@ dependencies = [
 
 [[package]]
 name = "zer0"
-version = "0.9.5"
+version = "0.9.7"
 dependencies = [
  "anyhow",
  "argon2",
@@ -4114,6 +4114,7 @@ dependencies = [
  "log",
  "lopdf",
  "mail-parser",
+ "memchr",
  "notify",
  "once_cell",
  "pdf-extract",

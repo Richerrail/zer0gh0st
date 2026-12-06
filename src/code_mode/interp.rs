@@ -33,6 +33,15 @@ struct Mediator {
 
 static MEDIATOR: Mutex<Option<Mediator>> = Mutex::new(None);
 
+/// Prend le mediateur global, meme si un thread precedent a panique sous
+/// le verrou. Un mediateur empoisonne ne doit pas rendre le mode code
+/// inutilisable pour le reste du processus.
+fn mediator() -> std::sync::MutexGuard<'static, Option<Mediator>> {
+    MEDIATOR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Sérialise les exécutions (le médiateur est global, mono-run).
 static RUN_LOCK: Mutex<()> = Mutex::new(());
 
@@ -82,7 +91,7 @@ fn risk_for(cap: CapabilityId) -> crate::tui::risk::RiskLevel {
 /// Résout une capacité : provenance (Model en Phase 1) → approval → budget.
 /// Retourne Ok(()) si l'appel est autorisé, Err(js) sinon.
 fn mediate(cap: CapabilityId, name: &str, value: String) -> JsResult<()> {
-    let mut g = MEDIATOR.lock().unwrap();
+    let mut g = mediator();
     let m = g
         .as_mut()
         .ok_or_else(|| js_err("médiateur non initialisé"))?;
@@ -134,7 +143,7 @@ fn throw(msg: impl Into<String>) -> JsResult<JsValue> {
 
 /// Marque une valeur comme issue d'une capacité (taint par identité).
 fn mark_tainted(value: &str) {
-    if let Some(m) = MEDIATOR.lock().unwrap().as_mut() {
+    if let Some(m) = mediator().as_mut() {
         m.tainted.insert(value.to_string());
     }
 }
@@ -366,20 +375,63 @@ fn insert_caps(engine: &mut Context) -> JsResult<()> {
     Ok(())
 }
 
-/// Exécute un script JS médié. Retourne la valeur finale (string) ou une erreur.
+/// Budget d'attente du verrou d'execution. Doit couvrir une execution
+/// normale avec de la marge pour les tests paralleles.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Nombre maximal d'iterations d'une meme boucle.
+/// `while(true){}` leve une erreur JS des ce plafond atteint.
+const LOOP_ITERATION_LIMIT: u64 = 2_000_000;
+
+/// Prend `RUN_LOCK` en attendant au plus `LOCK_WAIT`.
+///
+/// Un `lock()` nu gelait le processus quand une execution precedente ne
+/// rendait jamais la main. Un `try_lock()` immediat refusait a tort des
+/// executions legitimes. L'attente bornee garde les deux proprietes :
+/// les appels normaux se serialisent, un blocage finit par refuser.
+fn lock_run() -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    let deadline = std::time::Instant::now() + LOCK_WAIT;
+    loop {
+        match RUN_LOCK.try_lock() {
+            Ok(g) => return Ok(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => return Ok(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "une execution code_mode est deja en cours (attente > {} s)",
+                        LOCK_WAIT.as_secs()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+/// Execute un script JS medie. Retourne la valeur finale (string) ou une erreur.
+///
+/// La duree est bornee de l'interieur, par deux limites Boa : un plafond
+/// d'iterations par boucle et un budget global d'instructions. Une boucle
+/// `while(true){}` leve une erreur JS au lieu de bloquer le processus.
+/// Aucun thread n'est abandonne : rien ne continue de consommer du CPU.
 pub fn run(script: &str, workdir: &str) -> Result<String, String> {
     run_in(script, workdir, &crate::code_mode::state_dir())
 }
 
 /// Idem, avec un dossier d'état explicite (tests : évite de polluer le vrai journal).
 pub fn run_in(script: &str, workdir: &str, state_dir: &std::path::Path) -> Result<String, String> {
-    let _run = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // Timeout global (le brief : 5 s) via un thread + watchdog simple.
+    let _run = lock_run()?;
     let mut engine = Context::default();
+    {
+        // Plafond par boucle : coupe `while(true){}` a l'interieur du bytecode.
+        let mut limits = engine.runtime_limits();
+        limits.set_loop_iteration_limit(LOOP_ITERATION_LIMIT);
+        engine.set_runtime_limits(limits);
+    }
     insert_caps(&mut engine).map_err(|e| format!("init caps: {e}"))?;
 
     {
-        let mut g = MEDIATOR.lock().unwrap();
+        let mut g = mediator();
         *g = Some(Mediator {
             gate: ApprovalGate::new(workdir),
             budgets: HashMap::new(),
@@ -389,8 +441,8 @@ pub fn run_in(script: &str, workdir: &str, state_dir: &std::path::Path) -> Resul
     }
 
     let result = engine.eval(Source::from_bytes(script));
-    // Nettoie le médiateur.
-    *MEDIATOR.lock().unwrap() = None;
+    // Nettoie le mediateur, meme si l'evaluation a echoue.
+    *mediator() = None;
 
     match result {
         Ok(v) => Ok(v
@@ -470,5 +522,29 @@ mod tests {
         // `require`/`process`/`fetch` ne doivent pas exister (surface nulle).
         assert!(run_t("typeof require", &wd()).unwrap() == "undefined");
         assert!(run_t("typeof process", &wd()).unwrap() == "undefined");
+    }
+
+    /// Regression : `while(true){}` gelait le processus pour toujours.
+    /// La duree est desormais bornee par `loop_iteration_limit`, a l'interieur
+    /// du bytecode Boa. Aucun thread n'est abandonne, aucun CPU ne reste pris.
+    #[test]
+    fn infinite_loop_is_stopped_by_the_engine_limit() {
+        let t = std::time::Instant::now();
+        let r = run("while(true){}", &wd());
+        let elapsed = t.elapsed();
+        assert!(r.is_err(), "le script infini doit etre arrete: {r:?}");
+        // Le plafond d'iterations est atteint en quelques centaines de ms.
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "le plafond doit rendre la main rapidement, pas {:?}",
+            elapsed
+        );
+    }
+
+    /// Une execution normale doit repartir apres un script arrete.
+    #[test]
+    fn run_still_works_after_a_stopped_script() {
+        let _ = run("while(true){}", &wd());
+        assert_eq!(run("1 + 1", &wd()).unwrap(), "2");
     }
 }

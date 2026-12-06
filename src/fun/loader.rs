@@ -65,8 +65,21 @@ impl LoadedModule {
         let meta_fn: Symbol<unsafe extern "C" fn() -> *mut std::ffi::c_char> =
             unsafe { lib.get(b"zer0fun_module_meta")? };
         let meta_ptr = unsafe { meta_fn() };
-        let meta_json = unsafe { std::ffi::CString::from_raw(meta_ptr) };
-        let meta: Meta = serde_json::from_str(meta_json.to_str()?)?;
+
+        // Recopier la chaine, puis la rendre au module via sa fonction de
+        // liberation. Un `CString::from_raw` local supposerait le meme
+        // allocateur que le module, ce que le contrat FFI ne garantit pas.
+        let meta_fn_free: Symbol<unsafe extern "C" fn(*mut std::ffi::c_char)> =
+            unsafe { lib.get(b"zer0fun_meta_free")? };
+        let meta_json = if meta_ptr.is_null() {
+            return Err(anyhow!("metadonnees nulles"));
+        } else {
+            let borrowed = unsafe { std::ffi::CStr::from_ptr(meta_ptr) };
+            let owned = borrowed.to_str()?.to_string();
+            unsafe { meta_fn_free(meta_ptr) };
+            owned
+        };
+        let meta: Meta = serde_json::from_str(&meta_json)?;
 
         // Valider le nom
         meta.validate()?;
@@ -81,7 +94,10 @@ impl LoadedModule {
         let instance = unsafe { create_fn(ctx_ptr) };
 
         if instance.is_null() {
-            return Err(anyhow!("échec de la création du module"));
+            // Le module n'a pas pris possession du Box : on le reprend,
+            // sinon le contexte fuit a chaque echec de creation.
+            unsafe { drop(Box::from_raw(ctx_ptr as *mut Context)) };
+            return Err(anyhow!("Echec de la creation du module"));
         }
 
         // Récupérer les fonctions
@@ -153,13 +169,19 @@ impl Drop for LoadedModule {
     }
 }
 
-// Safety: le module est utilisé depuis un seul thread à la fois
+// SAFETY: `LoadedModule` porte des pointeurs bruts vers la bibliotheque
+// chargee (`instance`, `fns`). Le deplacer vers un autre thread est sur
+// parce que le module C n'est jamais appele en concurrence : `FunRegistry`
+// le detient en exclusivite et tous les appels passent par `&mut`.
+//
+// `Sync` n'est volontairement PAS implemente. Il autoriserait un partage
+// `&LoadedModule` entre threads, donc des appels concurrents vers le
+// module C, qui n'offre aucune garantie de ce type.
 unsafe impl Send for LoadedModule {}
-unsafe impl Sync for LoadedModule {}
 
 /// Vérifie la signature d'un module.
 fn verify_module_signature(path: &Path) -> Result<()> {
-    let sig_path = path.with_extension("so.sig");
+    let sig_path = super::lib_ext::signature_path(path);
 
     if !sig_path.exists() {
         return Err(anyhow!(

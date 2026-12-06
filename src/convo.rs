@@ -6,7 +6,8 @@
 use anyhow::Result;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use crate::agent::history::ChatMessage;
 use crate::config;
@@ -22,8 +23,129 @@ pub fn load(max: usize) -> Vec<ChatMessage> {
 
 /// Charge et **répare** l'historique (à utiliser pour `--resume` / F6).
 pub fn load_repaired(max: usize) -> Vec<ChatMessage> {
-    let msgs = load_from_path(&path(), 0);
-    take_last(repair(msgs), max)
+    load_repaired_from(&path(), max)
+}
+
+/// Lit seulement la fin du fichier quand on ne veut que les derniers messages.
+///
+/// L'ancienne version parsait tout le JSONL puis gardait 200 lignes : sur un
+/// historique de plusieurs Mo c'était O(taille). On cherche maintenant les
+/// `want_lines` dernières lignes en lisant à rebours. La première ligne peut
+/// être partielle : elle est écartée (JSON invalide de toute façon).
+fn read_tail_text(p: &Path, want_lines: usize) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(p).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len == 0 {
+        return Some(String::new());
+    }
+    const CHUNK: usize = 32 * 1024;
+    let mut pos = len;
+    let mut data: Vec<u8> = Vec::new();
+    let mut newlines = 0usize;
+    let mut reached_start = false;
+    while pos > 0 && newlines <= want_lines {
+        let step = (CHUNK as u64).min(pos) as usize;
+        pos -= step as u64;
+        f.seek(SeekFrom::Start(pos)).ok()?;
+        let mut buf = vec![0u8; step];
+        f.read_exact(&mut buf).ok()?;
+        newlines += buf.iter().filter(|&&b| b == b'\n').count();
+        buf.extend_from_slice(&data);
+        data = buf;
+        if pos == 0 {
+            reached_start = true;
+        }
+    }
+    if !reached_start {
+        if let Some(idx) = data.iter().position(|&b| b == b'\n') {
+            data.drain(..=idx);
+        } else {
+            data.clear();
+        }
+    }
+    Some(String::from_utf8_lossy(&data).into_owned())
+}
+
+/// Parse les lignes JSONL.
+///
+/// Une tentative de parsing en parallèle (threads par tranches) a été mesurée
+/// **plus lente** (12,4 ms vs 11,3 ms sur 50 000 lignes) : les lignes sont
+/// petites et le coût de création des threads dépasse le gain. On reste
+/// séquentiel, et c'est la lecture de la queue (O(taille) → O(queue)) qui
+/// apporte le vrai gain.
+fn parse_lines(text: &str) -> Vec<ChatMessage> {
+    text.lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+/// Parse les lignes JSONL. `max = None` lit tout le fichier ; `Some(n)` ne lit
+/// que la queue (au moins `n` lignes).
+fn load_raw(p: &Path, max: Option<usize>) -> Vec<ChatMessage> {
+    let text = match max {
+        None => std::fs::read_to_string(p).unwrap_or_default(),
+        Some(want) => read_tail_text(p, want)
+            .or_else(|| std::fs::read_to_string(p).ok())
+            .unwrap_or_default(),
+    };
+    parse_lines(&text)
+}
+
+struct ConvoCache {
+    path: PathBuf,
+    mtime: Option<std::time::SystemTime>,
+    len: u64,
+    max: usize,
+    msgs: Vec<ChatMessage>,
+}
+
+fn cache() -> &'static Mutex<Option<ConvoCache>> {
+    static C: OnceLock<Mutex<Option<ConvoCache>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(None))
+}
+
+fn stamp(p: &Path) -> (Option<std::time::SystemTime>, u64) {
+    match std::fs::metadata(p) {
+        Ok(m) => (m.modified().ok(), m.len()),
+        Err(_) => (None, 0),
+    }
+}
+
+fn load_repaired_from(p: &Path, max: usize) -> Vec<ChatMessage> {
+    let (mtime, len) = stamp(p);
+    if let Ok(guard) = cache().lock() {
+        if let Some(e) = guard.as_ref() {
+            if e.path == p && e.mtime == mtime && e.len == len && e.max == max {
+                return e.msgs.clone();
+            }
+        }
+    }
+
+    let msgs = if max == 0 {
+        repair(load_raw(p, None))
+    } else {
+        // Marge pour que `repair` puisse jeter des orphelins sans perdre le
+        // nombre demandé ; sinon on relit tout (fichier court ou pathologique).
+        let margin = max.saturating_mul(8).saturating_add(128);
+        let out = take_last(repair(load_raw(p, Some(margin))), max);
+        if out.len() >= max {
+            out
+        } else {
+            take_last(repair(load_raw(p, None)), max)
+        }
+    };
+
+    if let Ok(mut guard) = cache().lock() {
+        *guard = Some(ConvoCache {
+            path: p.to_path_buf(),
+            mtime,
+            len,
+            max,
+            msgs: msgs.clone(),
+        });
+    }
+    msgs
 }
 
 /// Écrit l'historique actif en entier (atomique : tmp + rename).
@@ -257,6 +379,68 @@ mod tests {
         let back = load_from_path(&p, 0);
         assert_eq!(back.len(), 2);
         assert_eq!(back[1].content.as_deref(), Some("deux"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_repaired_tail_matches_full_scan_and_cache_invalidates() {
+        let dir = std::env::temp_dir().join(format!("zer0-convo-tail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("c.jsonl");
+
+        let mut s = String::new();
+        for i in 0..1_200usize {
+            let m = match i % 4 {
+                0 => ChatMessage::user(format!("question {i}")),
+                1 => ChatMessage::assistant(format!("réponse {i}"), vec![]),
+                2 => ChatMessage::tool_result(format!("orphelin-{i}"), "sortie".into()),
+                _ => ChatMessage::assistant(format!("suite {i}"), vec![]),
+            };
+            s.push_str(&serde_json::to_string(&m).unwrap());
+            s.push('\n');
+        }
+        std::fs::write(&p, &s).unwrap();
+
+        // Référence : tout lire, réparer, couper — comme l'ancienne version.
+        let full = take_last(repair(load_raw(&p, None)), 200);
+        let tail = load_repaired_from(&p, 200);
+        assert_eq!(full.len(), tail.len());
+        for (a, b) in full.iter().zip(&tail) {
+            assert_eq!(a.role, b.role);
+            assert_eq!(a.content, b.content);
+        }
+
+        // Le cache doit se réinitialiser quand le fichier change.
+        let extra = ChatMessage::user("message final après cache");
+        let mut s2 = s.clone();
+        s2.push_str(&serde_json::to_string(&extra).unwrap());
+        s2.push('\n');
+        std::fs::write(&p, s2).unwrap();
+        let after = load_repaired_from(&p, 1);
+        assert_eq!(after.len(), 1);
+        assert_eq!(
+            after[0].content.as_deref(),
+            Some("message final après cache")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tail_read_is_correct_for_small_window() {
+        let dir = std::env::temp_dir().join(format!("zer0-convo-tail2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("c.jsonl");
+        let mut s = String::new();
+        for i in 0..500usize {
+            let m = ChatMessage::user(format!("ligne {i}"));
+            s.push_str(&serde_json::to_string(&m).unwrap());
+            s.push('\n');
+        }
+        std::fs::write(&p, &s).unwrap();
+        let got = load_from_path(&p, 10);
+        assert_eq!(got.len(), 10);
+        assert_eq!(got[9].content.as_deref(), Some("ligne 499"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

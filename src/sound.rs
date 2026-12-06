@@ -101,39 +101,44 @@ fn play(name: &str, data: &'static [u8]) {
     }
     let shown = path.to_string_lossy().to_string();
 
-    let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("powershell");
-        c.args([
-            "-NoProfile",
-            "-Command",
-            &format!("(New-Object Media.SoundPlayer '{shown}').PlaySync()"),
-        ]);
-        c
-    } else if cfg!(target_os = "macos") {
-        let mut c = Command::new("afplay");
-        c.arg(&shown);
-        c
-    } else if crate::platform::find_in_path("pw-play").is_some() {
-        let mut c = Command::new("pw-play");
-        c.arg(&shown);
-        c
-    } else if crate::platform::find_in_path("paplay").is_some() {
-        let mut c = Command::new("paplay");
-        c.arg(&shown);
-        c
-    } else if crate::platform::find_in_path("aplay").is_some() {
-        let mut c = Command::new("aplay");
-        c.args(["-q", &shown]);
-        c
-    } else {
-        // Aucun lecteur : silence total, pas d'erreur.
-        return;
-    };
-    let _ = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    // La création d'un processus (surtout PowerShell sur Windows) peut prendre
+    // assez de temps pour bloquer la boucle de la TUI. On la sort du thread
+    // appelant : le son reste best-effort et ne retarde jamais l'interface.
+    std::thread::spawn(move || {
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("powershell");
+            c.args([
+                "-NoProfile",
+                "-Command",
+                &format!("(New-Object Media.SoundPlayer '{shown}').PlaySync()"),
+            ]);
+            c
+        } else if cfg!(target_os = "macos") {
+            let mut c = Command::new("afplay");
+            c.arg(&shown);
+            c
+        } else if crate::platform::find_in_path("pw-play").is_some() {
+            let mut c = Command::new("pw-play");
+            c.arg(&shown);
+            c
+        } else if crate::platform::find_in_path("paplay").is_some() {
+            let mut c = Command::new("paplay");
+            c.arg(&shown);
+            c
+        } else if crate::platform::find_in_path("aplay").is_some() {
+            let mut c = Command::new("aplay");
+            c.args(["-q", &shown]);
+            c
+        } else {
+            // Aucun lecteur : silence total, pas d'erreur.
+            return;
+        };
+        let _ = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    });
 }
 
 #[cfg(test)]

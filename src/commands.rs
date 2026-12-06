@@ -632,9 +632,13 @@ pub fn embeddings_set(provider: &str, model: &str) -> Result<Vec<String>> {
     let p =
         crate::providers::find(provider).ok_or_else(|| anyhow!("provider inconnu: {provider}"))?;
     let mut g = crate::config::load_global();
+    let warm_start = g.embeddings.as_ref().map(|e| e.warm_start).unwrap_or(true);
+    let idle_stop_minutes = g.embeddings.as_ref().and_then(|e| e.idle_stop_minutes);
     g.embeddings = Some(crate::config::EmbeddingConfig {
         provider: Some(p.id.clone()),
         model: Some(model.to_string()),
+        warm_start,
+        idle_stop_minutes,
     });
     crate::config::save_global(&g)?;
     let mut out = vec![format!("Embedder: {}/{model}", p.id)];
@@ -787,7 +791,10 @@ fn is2xx(s: u16) -> bool {
 fn short(s: &str) -> String {
     let t = s.trim();
     if t.len() > 180 {
-        format!("{}…", &t[..180])
+        // `t.len()` compte des octets ; couper a 180 aveuglement panique si
+        // l'index tombe au milieu d'un caractere multi-octets (e, EUR, CJK...).
+        let cut = crate::util::floor_char_boundary(t, 180);
+        format!("{}…", &t[..cut])
     } else {
         t.to_string()
     }
@@ -1264,6 +1271,45 @@ pub fn kb_purge() -> Result<Vec<String>> {
     )])
 }
 
+/// Cache d'embeddings : statistiques, purge ou limite en Mio.
+pub fn kb_cache(action: Option<&str>) -> Result<Vec<String>> {
+    let action = action.map(|s| s.trim().to_ascii_lowercase());
+    match action.as_deref() {
+        None | Some("") | Some("stats") => {
+            let (entries, bytes) = crate::knowledge::embedding_cache_stats()?;
+            let limit = crate::knowledge::embedding_cache_limit_bytes();
+            let limit = if limit == 0 {
+                "illimitée".to_string()
+            } else {
+                format!("{} Mio", limit / (1024 * 1024))
+            };
+            Ok(vec![format!(
+                "Cache embeddings : {entries} entrée(s), {:.1} Mio / limite {}",
+                bytes as f64 / (1024.0 * 1024.0),
+                limit
+            )])
+        }
+        Some("purge") => {
+            let n = crate::knowledge::purge_embedding_cache()?;
+            Ok(vec![format!(
+                "Cache embeddings purgé : {n} entrée(s) supprimée(s)."
+            )])
+        }
+        Some(other) => {
+            let mb: u64 = other
+                .parse()
+                .map_err(|_| anyhow!("usage: kb cache [stats|purge|<Mio>]"))?;
+            if mb == 0 {
+                return Ok(vec!["Limite de cache retirée (illimitée).".to_string()]);
+            }
+            let n = crate::knowledge::limit_embedding_cache(mb.saturating_mul(1024 * 1024))?;
+            Ok(vec![format!(
+                "Cache embeddings limité à {mb} Mio : {n} entrée(s) évincée(s)."
+            )])
+        }
+    }
+}
+
 /// Retire de l'index les sources dont le chemin contient `pattern`.
 pub fn kb_dedupe() -> Result<Vec<String>> {
     let n = crate::knowledge::dedupe_sources()?;
@@ -1306,7 +1352,7 @@ pub fn kb_log(n: usize) -> Vec<String> {
 
 /// Liste les entrées (les plus récentes d'abord) + l'état de l'embedder.
 pub fn memory_list(limit: usize) -> Vec<String> {
-    let entries = crate::memory::load();
+    let entries = crate::memory::cached_entries();
     let n = limit.clamp(1, 500);
     let mut out = vec![format!(
         "Mémoire: {} entrée(s) — {}",
@@ -1317,13 +1363,21 @@ pub fn memory_list(limit: usize) -> Vec<String> {
         out.push("  (vide)".to_string());
     }
     for e in entries.iter().rev().take(n) {
+        // N'alloue le texte aplati que s'il contient vraiment un saut de ligne.
+        let flattened;
+        let text = if e.text.contains('\n') {
+            flattened = e.text.replace('\n', " ");
+            flattened.as_str()
+        } else {
+            e.text.as_str()
+        };
         out.push(format!(
             "  {} [{}]{}{} {}",
             e.id,
             e.trust,
             if e.trigger.is_some() { " testable" } else { "" },
             if e.vector.is_some() { " emb" } else { "" },
-            e.text.replace('\n', " ")
+            text
         ));
     }
     out.push(format!(
@@ -1337,9 +1391,19 @@ pub fn memory_list(limit: usize) -> Vec<String> {
 }
 
 pub fn memory_stats() -> Vec<String> {
-    let entries = crate::memory::load();
-    let probeable = entries.iter().filter(|e| e.trigger.is_some()).count();
-    let embedded = entries.iter().filter(|e| e.vector.is_some()).count();
+    let entries = crate::memory::cached_entries();
+    // Une seule passe : l'ancienne version parcourait toutes les entrées deux
+    // fois (testables, puis embarquées).
+    let mut probeable = 0usize;
+    let mut embedded = 0usize;
+    for e in entries.iter() {
+        if e.trigger.is_some() {
+            probeable += 1;
+        }
+        if e.vector.is_some() {
+            embedded += 1;
+        }
+    }
     vec![
         format!("Store      : {}", crate::memory::store_path().display()),
         format!("Entrées    : {}", entries.len()),
@@ -1812,5 +1876,26 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         assert!(rt.block_on(search("   ", 5)).is_err());
         assert!(rt.block_on(select_models(" ", 5)).is_err());
+    }
+
+    #[test]
+    fn short_never_panics_on_multibyte_boundary() {
+        // 179 octets ASCII + 'é' (2 octets) = 181 octets. L'index 180 tombe
+        // au milieu de 'é' : `&t[..180]` paniquait avant le correctif.
+        let s = format!("{}é", "a".repeat(179));
+        assert_eq!(s.len(), 181);
+        let out = short(&s);
+        assert!(out.ends_with('…'), "{out}");
+        // La coupe doit rester sur une frontière valide : 179 octets.
+        assert_eq!(out.chars().count(), 180); // 179 'a' + '…'
+
+        // Cas CJK : 3 octets par caractère, total non multiple de 3.
+        let cjk = format!("{}漢", "a".repeat(179));
+        assert_eq!(cjk.len(), 182);
+        let out = short(&cjk);
+        assert!(out.ends_with('…'), "{out}");
+
+        // Chaîne courte : inchangée, pas de marqueur.
+        assert_eq!(short("court"), "court");
     }
 }

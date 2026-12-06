@@ -94,7 +94,16 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
             return unsafe { cosine_avx2(a, b) };
         }
     }
-    cosine_portable(a, b)
+    #[cfg(target_arch = "aarch64")]
+    {
+        // NEON est le jeu de base d'AArch64 : pas de détection à l'exécution.
+        // SAFETY: intrinsics NEON disponibles sur toutes les cibles aarch64.
+        unsafe { cosine_neon(a, b) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        cosine_portable(a, b)
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -132,6 +141,54 @@ unsafe fn cosine_avx2(a: &[f32], b: &[f32]) -> f32 {
     let mut d = hsum256(dot);
     let mut aa = hsum256(na);
     let mut bb = hsum256(nb);
+    while i < n {
+        let x = a[i];
+        let y = b[i];
+        d += x * y;
+        aa += x * x;
+        bb += y * y;
+        i += 1;
+    }
+
+    if aa == 0.0 || bb == 0.0 {
+        0.0
+    } else {
+        d / (aa.sqrt() * bb.sqrt())
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn hsum128(v: core::arch::aarch64::float32x4_t) -> f32 {
+    use core::arch::aarch64::*;
+    vaddvq_f32(v)
+}
+
+/// Produit scalaire/normes en NEON 128 bits (4 f32) + FMA.
+///
+/// NEON est disponible sur toutes les cibles aarch64 (Apple Silicon, ARM64
+/// Linux) : aucun dispatch runtime n'est nécessaire.
+#[cfg(target_arch = "aarch64")]
+unsafe fn cosine_neon(a: &[f32], b: &[f32]) -> f32 {
+    use core::arch::aarch64::*;
+    let n = a.len().min(b.len());
+    let mut dot = vdupq_n_f32(0.0);
+    let mut na = vdupq_n_f32(0.0);
+    let mut nb = vdupq_n_f32(0.0);
+
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let x = vld1q_f32(a.as_ptr().add(i));
+        let y = vld1q_f32(b.as_ptr().add(i));
+        dot = vfmaq_f32(dot, x, y);
+        na = vfmaq_f32(na, x, x);
+        nb = vfmaq_f32(nb, y, y);
+        i += 4;
+    }
+
+    let mut d = hsum128(dot);
+    let mut aa = hsum128(na);
+    let mut bb = hsum128(nb);
     while i < n {
         let x = a[i];
         let y = b[i];
@@ -190,6 +247,26 @@ mod tests {
         let mut s = String::from("🦀é🦀é");
         assert!(truncate_utf8(&mut s, 3));
         assert_eq!(s.len(), 0);
+    }
+
+    #[test]
+    fn cosine_accelerated_matches_portable() {
+        let cases = [
+            (
+                vec![1.0f32, 2.0, 3.0, 4.0, 5.0],
+                vec![2.0, 0.0, 1.0, 0.5, 3.0],
+            ),
+            (vec![0.1f32; 17], vec![0.2f32; 17]),
+            (vec![], vec![]),
+        ];
+        for (a, b) in cases {
+            let portable = cosine_portable(&a, &b);
+            let accelerated = cosine(&a, &b);
+            assert!(
+                (portable - accelerated).abs() < 1e-5,
+                "{portable} vs {accelerated}"
+            );
+        }
     }
 
     #[test]

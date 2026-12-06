@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use sysinfo::{Components, System};
+use sysinfo::{Components, ProcessRefreshKind, ProcessesToUpdate, System};
 
 /// Un processus tel qu'affiché (top 8).
 #[derive(Debug, Clone, PartialEq)]
@@ -49,7 +49,16 @@ impl Monitor {
     }
 
     pub fn refresh(&mut self) {
-        self.sys.refresh_all();
+        // Ne rafraîchit que ce que `t0p` affiche : CPU, mémoire et processus
+        // (avec CPU/mémoire seulement). `refresh_all()` relisait aussi disques,
+        // réseaux et métadonnées de tous les processus à chaque tick.
+        self.sys.refresh_cpu_usage();
+        self.sys.refresh_memory();
+        self.sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_cpu().with_memory(),
+        );
         self.comps.refresh(true);
     }
 
@@ -61,25 +70,40 @@ impl Monitor {
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        let mut procs: Vec<Proc> = self
+        // Filtre et trie sur CPU/mémoire avant d'allouer les noms : sur une
+        // machine à centaines de processus, `name.to_string()` pour tout le
+        // monde était inutile.
+        let mut ranked: Vec<(sysinfo::Pid, f32, u64)> = self
             .sys
             .processes()
-            .values()
-            .map(|p| Proc {
-                pid: p.pid().as_u32(),
-                name: p.name().to_string_lossy().to_string(),
-                cpu: p.cpu_usage(),
-                mem: p.memory(),
-            })
-            .filter(|p| p.cpu > 0.05 || p.mem > 32 * 1024 * 1024)
+            .iter()
+            .map(|(pid, p)| (*pid, p.cpu_usage(), p.memory()))
+            .filter(|(_, cpu, mem)| *cpu > 0.05 || *mem > 32 * 1024 * 1024)
             .collect();
-        procs.sort_by(|a, b| {
-            b.cpu
-                .partial_cmp(&a.cpu)
+        let cmp = |a: &(sysinfo::Pid, f32, u64), b: &(sysinfo::Pid, f32, u64)| {
+            b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| b.mem.cmp(&a.mem))
-        });
-        procs.truncate(8);
+                .then_with(|| b.2.cmp(&a.2))
+        };
+        if ranked.len() > 8 {
+            // O(n) au lieu d'un tri complet O(n log n) pour ne garder que 8.
+            ranked.select_nth_unstable_by(8, cmp);
+            ranked.truncate(8);
+        }
+        ranked.sort_by(cmp);
+        let procs: Vec<Proc> = ranked
+            .into_iter()
+            .map(|(pid, cpu, mem)| Proc {
+                pid: pid.as_u32(),
+                name: self
+                    .sys
+                    .process(pid)
+                    .map(|p| p.name().to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                cpu,
+                mem,
+            })
+            .collect();
 
         let load = System::load_average();
         Snapshot {
@@ -312,5 +336,31 @@ mod tests {
             ..Default::default()
         };
         assert!(render(&s).contains("indisponible"));
+    }
+
+    #[test]
+    fn select_nth_keeps_the_same_top8_as_full_sort() {
+        let cmp = |a: &(usize, f32, u64), b: &(usize, f32, u64)| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.2.cmp(&a.2))
+        };
+        for n in [9usize, 50, 300, 1000] {
+            let base: Vec<(usize, f32, u64)> = (0..n)
+                .map(|i| (i, ((i * 37) % 1000) as f32, i as u64))
+                .collect();
+            let mut full = base.clone();
+            full.sort_by(cmp);
+            let expected: Vec<usize> = full.iter().take(8).map(|x| x.0).collect();
+
+            let mut selected = base;
+            if selected.len() > 8 {
+                selected.select_nth_unstable_by(8, cmp);
+                selected.truncate(8);
+            }
+            selected.sort_by(cmp);
+            let got: Vec<usize> = selected.iter().map(|x| x.0).collect();
+            assert_eq!(expected, got, "top 8 différent pour n={n}");
+        }
     }
 }

@@ -1,8 +1,12 @@
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config;
@@ -34,12 +38,109 @@ pub fn store_path() -> PathBuf {
 }
 
 pub fn load() -> Vec<MemoryEntry> {
-    let Ok(s) = std::fs::read_to_string(store_path()) else {
+    let p = store_path();
+    // Fichiers courants : lecture complète (plus rapide). Gros fichiers :
+    // streaming avec buffer réutilisé pour borner le pic mémoire, au prix
+    // d'environ 15-20 % de temps sur la lecture initiale (puis cache).
+    const STREAM_ABOVE: u64 = 8 * 1024 * 1024;
+    let stream = std::fs::metadata(&p)
+        .map(|m| m.len() >= STREAM_ABOVE)
+        .unwrap_or(false);
+    if !stream {
+        let Ok(s) = std::fs::read_to_string(&p) else {
+            return Vec::new();
+        };
+        return s
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+    }
+    let Ok(f) = std::fs::File::open(&p) else {
         return Vec::new();
     };
-    s.lines()
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect()
+    parse_lines_stream(BufReader::new(f))
+}
+
+/// Parse un flux JSONL avec **un seul buffer réutilisé** (pas d'allocation par
+/// ligne, pas de fichier entier en mémoire).
+fn parse_lines_stream<R: BufRead>(mut reader: R) -> Vec<MemoryEntry> {
+    let mut buf: Vec<u8> = Vec::with_capacity(4 * 1024);
+    let mut out = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buf);
+                let line = line.trim_end_matches(['\r', '\n']);
+                if let Ok(e) = serde_json::from_str::<MemoryEntry>(line) {
+                    out.push(e);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+/// Cache des entrées parsées, invalidé par `(mtime, taille)` du JSONL.
+struct LoadCache {
+    stamp: (u64, u64),
+    entries: Arc<Vec<MemoryEntry>>,
+}
+
+static LOAD_CACHE: OnceLock<Mutex<Option<LoadCache>>> = OnceLock::new();
+
+fn load_cache() -> &'static Mutex<Option<LoadCache>> {
+    LOAD_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn invalidate_cache() {
+    if let Ok(mut guard) = load_cache().lock() {
+        *guard = None;
+    }
+}
+
+fn file_stamp() -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(store_path()).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos() as u64;
+    Some((mtime, meta.len()))
+}
+
+/// Version mémorisée pour la recherche : évite de relire/parser le JSONL à
+/// chaque `memory_search`. Les écritures invalident explicitement le cache.
+fn load_cached() -> Arc<Vec<MemoryEntry>> {
+    let stamp = file_stamp();
+    if let Some(stamp) = stamp {
+        if let Ok(guard) = load_cache().lock() {
+            if let Some(cache) = &*guard {
+                if cache.stamp == stamp {
+                    return cache.entries.clone();
+                }
+            }
+        }
+    }
+    let entries = Arc::new(load());
+    if let Some(stamp) = stamp {
+        if let Ok(mut guard) = load_cache().lock() {
+            *guard = Some(LoadCache {
+                stamp,
+                entries: entries.clone(),
+            });
+        }
+    }
+    entries
+}
+
+/// Entrées partagées via le cache. Lecture seule : le `Arc` évite de reparser
+/// le JSONL et partage la même copie entre appelants.
+pub fn cached_entries() -> Arc<Vec<MemoryEntry>> {
+    load_cached()
 }
 
 fn rewrite(entries: &[MemoryEntry]) -> Result<()> {
@@ -47,17 +148,25 @@ fn rewrite(entries: &[MemoryEntry]) -> Result<()> {
     if let Some(dir) = p.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let mut out = String::new();
-    for e in entries {
-        out.push_str(&serde_json::to_string(e)?);
-        out.push('\n');
-    }
-    std::fs::write(&p, out)?;
-    #[cfg(unix)]
+    // Écriture incrémentale et **atomique** : un fichier temporaire, sync, puis
+    // `rename`. Une coupure laisse l'ancienne mémoire intacte.
+    let tmp = p.with_extension("jsonl.tmp");
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+        let mut w = BufWriter::new(std::fs::File::create(&tmp)?);
+        for e in entries {
+            serde_json::to_writer(&mut w, e)?;
+            w.write_all(b"\n")?;
+        }
+        w.flush()?;
+        w.get_ref().sync_all()?;
     }
+    // La memoire contient des faits durables : lisible par le proprietaire.
+    crate::platform::restrict_permissions(&tmp, false)?;
+    if let Err(e) = std::fs::rename(&tmp, &p) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    invalidate_cache();
     Ok(())
 }
 
@@ -171,6 +280,7 @@ fn append(e: &MemoryEntry) -> Result<()> {
     }
     let mut f = OpenOptions::new().create(true).append(true).open(&p)?;
     writeln!(f, "{}", serde_json::to_string(e)?)?;
+    invalidate_cache();
     Ok(())
 }
 
@@ -178,18 +288,19 @@ fn append(e: &MemoryEntry) -> Result<()> {
 
 /// Configured embedder id, e.g. `local/bge-m3` — or `None` if unset.
 pub fn embedder_id() -> Option<String> {
-    let g = config::load_global();
-    let e = g.embeddings?;
+    let g = config::load_global_arc();
+    let e = g.embeddings.clone()?;
     let provider = e.provider?;
     let model = e.model?;
     Some(format!("{provider}/{model}"))
 }
 
-/// Call an OpenAI-compatible `/embeddings` endpoint.
-pub async fn embed(text: &str) -> Result<Vec<f32>> {
-    let g = config::load_global();
+/// Résout l'endpoint d'embedding : (modèle, base_url, clé).
+async fn embedding_target_common(ensure_local: bool) -> Result<(String, String, Option<String>)> {
+    let g = config::load_global_arc();
     let e = g
         .embeddings
+        .clone()
         .ok_or_else(|| anyhow!("aucun embedder configuré"))?;
     let provider_id = e
         .provider
@@ -200,22 +311,214 @@ pub async fn embed(text: &str) -> Result<Vec<f32>> {
     let provider =
         providers::find(&provider_id).ok_or_else(|| anyhow!("provider inconnu: {provider_id}"))?;
     // Embedder local : le serveur (llama-server --embeddings) est démarré à la
-    // demande. Pas de clé, pas de réseau — et une erreur explicite si le GGUF
-    // manque (`zer0 kb embed fetch`).
+    // demande pour l'ingestion. Sur le chemin de **recherche**, on ne démarre
+    // pas : on teste une disponibilité rapide et mémorisée, sinon on retombe
+    // en FTS sans payer 1,2 s par message.
     if provider.id == "local-embed" {
-        crate::local::ensure_embed(Some(&model)).await?;
+        if ensure_local {
+            crate::local::ensure_embed(Some(&model)).await?;
+        } else if !crate::local::embed_available().await {
+            return Err(anyhow!("serveur d'embedding local indisponible"));
+        }
     }
     // Même transport que le chat : passerelle si elle tourne (clé jamais dans
     // l'agent), sinon direct. Sinon l'embedding partait en direct → 401.
     let (base_url, key) = config::endpoint_for(&provider);
+    Ok((model, base_url, key))
+}
 
-    let url = format!("{}/embeddings", base_url.trim_end_matches('/'));
-    let body = serde_json::json!({ "model": model, "input": text });
-    let mut req = http_client::HTTP_CLIENT.post(&url).json(&body);
-    if let Some(k) = key {
-        req = req.bearer_auth(k);
+async fn embedding_target() -> Result<(String, String, Option<String>)> {
+    embedding_target_common(true).await
+}
+
+async fn embedding_target_search() -> Result<(String, String, Option<String>)> {
+    embedding_target_common(false).await
+}
+
+/// Vrai si le modele cible est servi par le `llama-server` local.
+///
+/// `local-embed/...` est le prefixe pose par `zer0 embeddings set local-embed`.
+/// On teste aussi le nom court, au cas ou le prefixe serait absent.
+fn is_local_embedder(model: &str) -> bool {
+    let m = model.trim();
+    m.starts_with("local-embed/")
+        || m.starts_with("local/")
+        || m == "bge-m3"
+        || m.starts_with("bge-m3")
+}
+
+/// Normalise un texte pour l'embedder **local** (llama-server).
+///
+/// Constat mesure sur `llama-server` b13004 et b13024 : `POST /v1/embeddings`
+/// renvoie `500 invalid unordered_map<K, T> key` des que le texte contient un
+/// blanc vertical (`\n`, `\r`, `\t`) ou l'un des caracteres absents du
+/// vocabulaire du modele (`\u{2026}` ellipsis, `\u{00b2}` carre). Verifie
+/// avec curl : le defaut est dans le serveur, pas dans zer0.
+///
+/// On remplace donc ces caracteres par un equivalent ASCII avant l'appel. Le
+/// texte stocke dans `knowledge` reste **intact** : seule la requete
+/// d'embedding est normalisee. Les providers distants ne sont pas touches.
+pub fn sanitize_for_local_embedder(text: &str) -> Cow<'_, str> {
+    const NS: &[char] = &[
+        '\u{2026}', // ellipsis
+        '\u{00b2}', // exposant 2
+        '\u{00b3}', // exposant 3
+        '\u{2070}', '\u{00b9}', '\u{2074}', '\u{2075}', '\u{2076}', '\u{2077}', '\u{2078}',
+        '\u{2079}',
+    ];
+    let needs = text.chars().any(|ch| {
+        ch == '\n'
+            || ch == '\r'
+            || ch == '\t'
+            || ch == '\u{0b}'
+            || ch == '\u{0c}'
+            || NS.contains(&ch)
+    });
+    if !needs {
+        return Cow::Borrowed(text);
     }
-    let resp = req.send().await?;
+    let mut out = String::with_capacity(text.len() + 8);
+    for ch in text.chars() {
+        match ch {
+            '\n' | '\r' | '\t' | '\u{0b}' | '\u{0c}' => out.push(' '),
+            '\u{2026}' => out.push_str("..."),
+            '\u{00b2}' => out.push('2'),
+            '\u{00b3}' => out.push('3'),
+            '\u{2070}' => out.push('0'),
+            '\u{00b9}' => out.push('1'),
+            '\u{2074}' => out.push('4'),
+            '\u{2075}' => out.push('5'),
+            '\u{2076}' => out.push('6'),
+            '\u{2077}' => out.push('7'),
+            '\u{2078}' => out.push('8'),
+            '\u{2079}' => out.push('9'),
+            _ => out.push(ch),
+        }
+    }
+    // Compacte les espaces multiples crees par la substitution.
+    let mut compact = String::with_capacity(out.len());
+    let mut prev_space = false;
+    for ch in out.chars() {
+        if ch == ' ' {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        compact.push(ch);
+    }
+    Cow::Owned(compact)
+}
+
+/// Nombre de retries sur erreurs transitoires (0 = désactivé).
+fn embed_retry_max() -> u32 {
+    crate::util::env_u64("ZER0_EMBED_RETRY_MAX", 3, 0).min(6) as u32
+}
+
+/// Call an OpenAI-compatible `/embeddings` endpoint (peut démarrer l'embedder local).
+pub async fn embed(text: &str) -> Result<Vec<f32>> {
+    let target = embedding_target().await?;
+    embed_with_target(text, target).await
+}
+
+/// Cache LRU borné des vecteurs de **requêtes** (pas les chunks).
+///
+/// Une requête déjà vue (retry, renvoi, outil) ne rappelle pas l'embedder :
+/// utile quand la veille l'a arrêté. 128 × 1024 f32 ≈ 512 Kio.
+const QUERY_EMBED_CACHE_MAX: usize = 128;
+
+struct QueryEmbedCache {
+    /// (embedder, sha256(texte), vecteur)
+    entries: VecDeque<(String, String, Vec<f32>)>,
+}
+
+static QUERY_EMBED_CACHE: std::sync::OnceLock<std::sync::Mutex<QueryEmbedCache>> =
+    std::sync::OnceLock::new();
+
+fn query_embed_cache() -> &'static std::sync::Mutex<QueryEmbedCache> {
+    QUERY_EMBED_CACHE.get_or_init(|| {
+        std::sync::Mutex::new(QueryEmbedCache {
+            entries: VecDeque::new(),
+        })
+    })
+}
+
+fn text_hash(text: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(text.as_bytes());
+    format!("{:x}", h.finalize())
+}
+
+fn query_cache_get(embedder: &str, hash: &str) -> Option<Vec<f32>> {
+    let mut cache = query_embed_cache().lock().ok()?;
+    let pos = cache
+        .entries
+        .iter()
+        .position(|(e, h, _)| e == embedder && h == hash)?;
+    let entry = cache.entries.remove(pos)?;
+    let vector = entry.2.clone();
+    cache.entries.push_front(entry);
+    Some(vector)
+}
+
+fn query_cache_put(embedder: &str, hash: String, vector: &[f32]) {
+    if let Ok(mut cache) = query_embed_cache().lock() {
+        cache
+            .entries
+            .retain(|(e, h, _)| !(e == embedder && h == &hash));
+        cache
+            .entries
+            .push_front((embedder.to_string(), hash, vector.to_vec()));
+        while cache.entries.len() > QUERY_EMBED_CACHE_MAX {
+            cache.entries.pop_back();
+        }
+    }
+}
+
+/// Embedding d'une **requête de recherche** : ne démarre jamais le serveur
+/// local et échoue vite s'il est absent, pour laisser le repli FTS.
+pub async fn embed_for_search(text: &str) -> Result<Vec<f32>> {
+    let embedder = embedder_id();
+    let hash = embedder.as_ref().map(|_| text_hash(text));
+    if let (Some(e), Some(h)) = (embedder.as_deref(), hash.as_deref()) {
+        if let Some(vector) = query_cache_get(e, h) {
+            return Ok(vector);
+        }
+    }
+    let target = embedding_target_search().await?;
+    let vector = embed_with_target(text, target).await?;
+    if let (Some(e), Some(h)) = (embedder.as_deref(), hash) {
+        query_cache_put(e, h, &vector);
+    }
+    Ok(vector)
+}
+
+async fn embed_with_target(
+    text: &str,
+    (model, base_url, key): (String, String, Option<String>),
+) -> Result<Vec<f32>> {
+    let url = format!("{}/embeddings", base_url.trim_end_matches('/'));
+    // llama-server local casse sur les blancs verticaux et quelques caracteres
+    // hors vocabulaire : on normalise la requete, pas le texte stocke.
+    let payload = if is_local_embedder(&model) {
+        sanitize_for_local_embedder(text).into_owned()
+    } else {
+        text.to_string()
+    };
+    let body = serde_json::json!({ "model": model, "input": payload });
+    let resp = http_client::send_with_retry(
+        || {
+            let mut req = http_client::HTTP_CLIENT.post(&url).json(&body);
+            if let Some(k) = &key {
+                req = req.bearer_auth(k.as_str());
+            }
+            req
+        },
+        embed_retry_max(),
+    )
+    .await?;
     if !resp.status().is_success() {
         let st = resp.status();
         let t = resp.text().await.unwrap_or_default();
@@ -232,6 +535,82 @@ pub async fn embed(text: &str) -> Result<Vec<f32>> {
         .iter()
         .filter_map(|x| x.as_f64().map(|f| f as f32))
         .collect())
+}
+
+/// Embeddings de plusieurs textes en **une seule requête** (`input` tableau).
+///
+/// Beaucoup de providers OpenAI-compatibles acceptent un tableau ; cela évite
+/// un aller-retour HTTP par chunk. L'ordre est reconstruit via `index` (ou la
+/// position) et vérifié contre la taille demandée.
+pub async fn embed_batch(texts: &[String]) -> Result<Vec<Vec<f32>>> {
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (model, base_url, key) = embedding_target().await?;
+    let url = format!("{}/embeddings", base_url.trim_end_matches('/'));
+    // Meme normalisation que `embed` : le serveur local refuse les blancs
+    // verticaux et quelques caracteres hors vocabulaire.
+    let payload: Vec<String> = if is_local_embedder(&model) {
+        texts
+            .iter()
+            .map(|t| sanitize_for_local_embedder(t).into_owned())
+            .collect()
+    } else {
+        texts.to_vec()
+    };
+    let body = serde_json::json!({ "model": model, "input": payload });
+    let resp = http_client::send_with_retry(
+        || {
+            let mut req = http_client::HTTP_CLIENT.post(&url).json(&body);
+            if let Some(k) = &key {
+                req = req.bearer_auth(k.as_str());
+            }
+            req
+        },
+        embed_retry_max(),
+    )
+    .await?;
+    if !resp.status().is_success() {
+        let st = resp.status();
+        let t = resp.text().await.unwrap_or_default();
+        return Err(anyhow!(
+            "embeddings {st}: {}",
+            t.chars().take(160).collect::<String>()
+        ));
+    }
+    let v: serde_json::Value = resp.json().await?;
+    let arr = v["data"]
+        .as_array()
+        .ok_or_else(|| anyhow!("réponse d'embedding invalide"))?;
+    if arr.len() != texts.len() {
+        bail!(
+            "réponse d'embedding incomplète : {} vecteur(s) pour {} texte(s)",
+            arr.len(),
+            texts.len()
+        );
+    }
+    let mut out: Vec<Option<Vec<f32>>> = vec![None; texts.len()];
+    for (position, item) in arr.iter().enumerate() {
+        let index = item["index"]
+            .as_u64()
+            .map(|i| i as usize)
+            .unwrap_or(position);
+        if index >= out.len() {
+            bail!("index d'embedding hors bornes : {index}");
+        }
+        let embedding = item["embedding"]
+            .as_array()
+            .ok_or_else(|| anyhow!("réponse d'embedding invalide"))?;
+        out[index] = Some(
+            embedding
+                .iter()
+                .filter_map(|x| x.as_f64().map(|f| f as f32))
+                .collect(),
+        );
+    }
+    out.into_iter()
+        .map(|v| v.ok_or_else(|| anyhow!("réponse d'embedding incomplète")))
+        .collect()
 }
 
 // --------------------------------------------------------------------- save
@@ -330,17 +709,29 @@ pub struct SearchOutcome {
     pub embedders_seen: Vec<String>,
 }
 
+/// Classe deux entrées mémoire par score décroissant (tie-break par id).
+fn rank_by_score(a: &(f32, &MemoryEntry), b: &(f32, &MemoryEntry)) -> std::cmp::Ordering {
+    b.0.partial_cmp(&a.0)
+        .unwrap_or(std::cmp::Ordering::Equal)
+        .then_with(|| a.1.id.cmp(&b.1.id))
+}
+
 pub async fn search(query: &str, k: usize) -> SearchOutcome {
-    // `load()` lit un JSONL : hors du worker async (la recherche mémoire peut
-    // être appelée à chaque tour par l'outil `memory_search`).
-    let entries = tokio::task::spawn_blocking(load).await.unwrap_or_default();
+    // `load_cached()` parse le JSONL hors du worker async ; le cache évite de
+    // relire tout le fichier à chaque `memory_search`.
+    let entries = tokio::task::spawn_blocking(load_cached)
+        .await
+        .unwrap_or_default();
     let total = entries.len();
     let probeable = entries.iter().filter(|e| e.trigger.is_some()).count();
 
-    let mut embedders_seen: Vec<String> =
-        entries.iter().filter_map(|e| e.embedder.clone()).collect();
-    embedders_seen.sort();
-    embedders_seen.dedup();
+    let mut seen: Vec<&str> = entries
+        .iter()
+        .filter_map(|e| e.embedder.as_deref())
+        .collect();
+    seen.sort_unstable();
+    seen.dedup();
+    let embedders_seen: Vec<String> = seen.into_iter().map(str::to_string).collect();
 
     let query_embedder = embedder_id();
     let mut degraded = false;
@@ -350,7 +741,7 @@ pub async fn search(query: &str, k: usize) -> SearchOutcome {
     let mut used_vectors = false;
 
     if let Some(qe) = &query_embedder {
-        match embed(query).await {
+        match embed_for_search(query).await {
             Ok(qv) => {
                 used_vectors = true;
                 let mut scored: Vec<(f32, &MemoryEntry)> = entries
@@ -358,7 +749,13 @@ pub async fn search(query: &str, k: usize) -> SearchOutcome {
                     .filter(|e| e.embedder.as_deref() == Some(qe.as_str()) && e.vector.is_some())
                     .map(|e| (cosine(&qv, e.vector.as_ref().unwrap()), e))
                     .collect();
-                scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                if k == 0 {
+                    scored.clear();
+                } else if scored.len() > k {
+                    scored.select_nth_unstable_by(k, rank_by_score);
+                    scored.truncate(k);
+                }
+                scored.sort_by(rank_by_score);
                 hits = scored
                     .into_iter()
                     .take(k)
@@ -402,7 +799,13 @@ pub async fn search(query: &str, k: usize) -> SearchOutcome {
             .filter(|e| e.text.to_ascii_lowercase().contains(&q))
             .map(|e| (1.0, e))
             .collect();
-        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        if k == 0 {
+            scored.clear();
+        } else if scored.len() > k {
+            scored.select_nth_unstable_by(k, rank_by_score);
+            scored.truncate(k);
+        }
+        scored.sort_by(rank_by_score);
         hits = scored
             .into_iter()
             .take(k)
@@ -483,4 +886,48 @@ pub fn format_outcome(o: &SearchOutcome) -> String {
         ));
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: &str, text: &str) -> MemoryEntry {
+        MemoryEntry {
+            id: id.to_string(),
+            text: text.to_string(),
+            trigger: None,
+            embedder: None,
+            vector: None,
+            trust: "untrusted".into(),
+            created_at: 1,
+            tags: vec![],
+        }
+    }
+
+    #[test]
+    fn parse_lines_stream_ignore_les_lignes_invalides() {
+        let line = serde_json::to_string(&entry("a", "bonjour")).unwrap();
+        let data = format!("{line}\n\npas du json\n{line}\r\n");
+        let got = parse_lines_stream(std::io::Cursor::new(data));
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].id, "a");
+        assert_eq!(got[1].text, "bonjour");
+    }
+
+    #[test]
+    fn query_cache_is_bounded_and_reuses_vectors() {
+        query_cache_put("test-embedder", "hash-a".into(), &[1.0, 2.0]);
+        assert_eq!(
+            query_cache_get("test-embedder", "hash-a"),
+            Some(vec![1.0, 2.0])
+        );
+        assert_eq!(query_cache_get("test-embedder", "absent"), None);
+
+        for i in 0..(QUERY_EMBED_CACHE_MAX + 8) {
+            query_cache_put("test-embedder", format!("k{i}"), &[i as f32]);
+        }
+        let len = query_embed_cache().lock().unwrap().entries.len();
+        assert!(len <= QUERY_EMBED_CACHE_MAX, "cache non borné: {len}");
+    }
 }
