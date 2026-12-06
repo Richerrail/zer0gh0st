@@ -1,6 +1,8 @@
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
@@ -413,11 +415,76 @@ pub async fn embed(text: &str) -> Result<Vec<f32>> {
     embed_with_target(text, target).await
 }
 
+/// Cache LRU borné des vecteurs de **requêtes** (pas les chunks).
+///
+/// Une requête déjà vue (retry, renvoi, outil) ne rappelle pas l'embedder :
+/// utile quand la veille l'a arrêté. 128 × 1024 f32 ≈ 512 Kio.
+const QUERY_EMBED_CACHE_MAX: usize = 128;
+
+struct QueryEmbedCache {
+    /// (embedder, sha256(texte), vecteur)
+    entries: VecDeque<(String, String, Vec<f32>)>,
+}
+
+static QUERY_EMBED_CACHE: std::sync::OnceLock<std::sync::Mutex<QueryEmbedCache>> =
+    std::sync::OnceLock::new();
+
+fn query_embed_cache() -> &'static std::sync::Mutex<QueryEmbedCache> {
+    QUERY_EMBED_CACHE.get_or_init(|| {
+        std::sync::Mutex::new(QueryEmbedCache {
+            entries: VecDeque::new(),
+        })
+    })
+}
+
+fn text_hash(text: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(text.as_bytes());
+    format!("{:x}", h.finalize())
+}
+
+fn query_cache_get(embedder: &str, hash: &str) -> Option<Vec<f32>> {
+    let mut cache = query_embed_cache().lock().ok()?;
+    let pos = cache
+        .entries
+        .iter()
+        .position(|(e, h, _)| e == embedder && h == hash)?;
+    let entry = cache.entries.remove(pos)?;
+    let vector = entry.2.clone();
+    cache.entries.push_front(entry);
+    Some(vector)
+}
+
+fn query_cache_put(embedder: &str, hash: String, vector: &[f32]) {
+    if let Ok(mut cache) = query_embed_cache().lock() {
+        cache
+            .entries
+            .retain(|(e, h, _)| !(e == embedder && h == &hash));
+        cache
+            .entries
+            .push_front((embedder.to_string(), hash, vector.to_vec()));
+        while cache.entries.len() > QUERY_EMBED_CACHE_MAX {
+            cache.entries.pop_back();
+        }
+    }
+}
+
 /// Embedding d'une **requête de recherche** : ne démarre jamais le serveur
 /// local et échoue vite s'il est absent, pour laisser le repli FTS.
 pub async fn embed_for_search(text: &str) -> Result<Vec<f32>> {
+    let embedder = embedder_id();
+    let hash = embedder.as_ref().map(|_| text_hash(text));
+    if let (Some(e), Some(h)) = (embedder.as_deref(), hash.as_deref()) {
+        if let Some(vector) = query_cache_get(e, h) {
+            return Ok(vector);
+        }
+    }
     let target = embedding_target_search().await?;
-    embed_with_target(text, target).await
+    let vector = embed_with_target(text, target).await?;
+    if let (Some(e), Some(h)) = (embedder.as_deref(), hash) {
+        query_cache_put(e, h, &vector);
+    }
+    Ok(vector)
 }
 
 async fn embed_with_target(
@@ -838,5 +905,21 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].id, "a");
         assert_eq!(got[1].text, "bonjour");
+    }
+
+    #[test]
+    fn query_cache_is_bounded_and_reuses_vectors() {
+        query_cache_put("test-embedder", "hash-a".into(), &[1.0, 2.0]);
+        assert_eq!(
+            query_cache_get("test-embedder", "hash-a"),
+            Some(vec![1.0, 2.0])
+        );
+        assert_eq!(query_cache_get("test-embedder", "absent"), None);
+
+        for i in 0..(QUERY_EMBED_CACHE_MAX + 8) {
+            query_cache_put("test-embedder", format!("k{i}"), &[i as f32]);
+        }
+        let len = query_embed_cache().lock().unwrap().entries.len();
+        assert!(len <= QUERY_EMBED_CACHE_MAX, "cache non borné: {len}");
     }
 }
