@@ -411,7 +411,7 @@ pub fn load_global_arc() -> Arc<GlobalConfig> {
         if let Some((p, s, cfg, _)) = guard.as_ref() {
             if p == &path && s == &stamp {
                 let arc = cfg.clone();
-                *guard = Some((p.clone(), s.clone(), arc.clone(), std::time::Instant::now()));
+                *guard = Some((p.clone(), *s, arc.clone(), std::time::Instant::now()));
                 return arc;
             }
         }
