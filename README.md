@@ -40,7 +40,7 @@ n'affiche pas les vidéos.
 > puis
 > `ffmpeg -i demo.mp4 -i pal.png -lavfi "fps=12,scale=900:-1:flags=lanczos[x];[x][1:v]paletteuse" demo.gif`.
 
-| Palette `/` (103 commandes) et Zero-chan | `zer0CL` : un shell dans le panneau |
+| Palette `/` (plus de 100 commandes) et Zero-chan | `zer0CL` : un shell dans le panneau |
 |---|---|
 | ![Palette de commandes](./screenshot.png) | ![zer0CL](./screenshot1.png) |
 
@@ -198,8 +198,8 @@ Détail complet du modèle de menace : [`SAFETY.md`](./SAFETY.md).
 |---|---|
 | **TUI** | banner `ZER0│GH0ST` (`ghost in the shell`) animé, statut, **palette `/` filtrante** (`F2` l'ouvre aussi), **sélection navigable** `/model` et `/provider`, **molette** (conversation / panneaux), raisonnement affiché, **panneau latéral**, **saisie style Pi**, **historique ↑↓** |
 | **Boucle d'agent** | appels d'outils, streaming SSE, 8 itérations maximum, budget de 24 outils par tour, détection de boucle |
-| **Containment** | réponse coupée à 1 Mo, timeout d'inactivité 240 s, `/stop` |
-| **Multi-provider** | 10 providers intégrés et des providers personnalisés, **transport automatique** via `zer0-gw` (clés hors de l'agent) ou direct, failover |
+| **Containment** | sortie d'outil envoyée au modèle plafonnée à **4 000 caractères** (tête + queue), buffer de streaming plafonné à **1,2 M caractères**, timeout d'inactivité 240 s, `/stop` |
+| **Multi-provider** | **11 providers intégrés** (dont `local` et `local-embed`) et des providers personnalisés, **transport automatique** via `zer0-gw` (clés hors de l'agent) ou direct, failover |
 | **Résilience** | bascule d'endpoints, backoff 429, blacklist d'échecs 120 s, messages par code HTTP |
 | **Gratuit** | découverte des modèles `:free` (OpenRouter public), `select` par **benchmarks réels** |
 | **Rôles** | `main/code/reasoning/writing/vision/fast/utility/review`, sélection auto par catégorie · `/role off` = un seul modèle, sans bascule |
@@ -217,8 +217,8 @@ Détail complet du modèle de menace : [`SAFETY.md`](./SAFETY.md).
 | **Tâches** | liste Markdown `.zer0/tasks.md`, `claim/done`, boucle `/work` par sous-agent ; **porte d'honnêteté** : `done` refusé si un livrable mentionné est absent ou vide |
 | **Sous-agents** | `/ask`, `/review`, `/jev` en contexte isolé |
 | **0box** | débat code → reasoning → MAIN : MAIN **synthétise en texte** ; il n'ouvre les outils d'écriture que si le sujet demande explicitement un livrable |
-| **Outils** | 18 outils : `code_exec`, `text_editor`, `read_image` (OCR), `web_search`, `web_read`, `memory_*`, `knowledge_*`, `task_*`, `delegate`, `0box` |
-| **Local** | chat rapide **sans outils** (prompt d'une phrase, contexte 2048, `--no-warmup`, `-np 1`), GGUF scannés, serveur préchargé en 3 s |
+| **Outils** | **20 outils** : `code_exec`, `code_mode`, `text_editor`, `read_image` (OCR), `web_search`, `web_read`, `email`, `memory_*`, `knowledge_*`, `task_*`, `delegate`, `0box` |
+| **Local** | chat rapide **sans outils** (prompt d'une phrase, contexte 2048, `--no-warmup`, `-np 1`), GGUF scannés, serveur préchargé en arrière-plan |
 | **GPU** | `-ngl` automatique : CUDA/Vulkan/ROCm via `llama-server --list-devices`, **Metal** sur macOS ; `ZER0_GPU_LAYERS=auto\|0\|N` |
 | **Thermique** | Linux : alerte 80 °C, génération coupée à 88 °C, serveur arrêté à 92 °C (`ZER0_TEMP_*`) |
 | **Explorateur** | mod `0file` dans le panneau latéral : dossiers/fichiers, navigation, tailles, `c` copie le chemin absolu, `.` cachés. Lecture seule |
@@ -694,7 +694,7 @@ de connaissance :
 |---|---|
 | 🐧 Linux | `rm -rf ~/.config/zer0 ~/.local/share/zer0gh0st` |
 | 🍎 macOS | `rm -rf ~/Library/Application\ Support/zer0 ~/Library/Application\ Support/zer0gh0st` |
-| 🪟 Windows | `%APPDATA%\zer0` et `%LOCALAPPDATA%\zer0gh0st` |
+| 🪟 Windows | `%APPDATA%\zer0` et `%APPDATA%\zer0gh0st` |
 | 🐧🍎🪟 `cargo install` | le binaire est dans `~/.cargo/bin/zer0` (`cargo uninstall zer0`) |
 
 > `zer0` (ou `zer0.exe`) est un **binaire autonome**. Le supprimer ne laisse
@@ -849,6 +849,13 @@ pratique pour la CI.
 
 ## 9. Configuration
 
+`<données>` désigne le dossier de données de zer0 :
+
+- Linux : `~/.local/share/zer0gh0st`
+- macOS : `~/Library/Application Support/zer0gh0st`
+- Windows : `%APPDATA%\zer0gh0st\data`
+- Surcharge : `ZER0_DATA_DIR`
+
 | Chemin | Rôle |
 |---|---|
 | `~/.config/zer0/config.toml` | **réglages** (provider/modèle, routes, rôles) — **aucun secret** (chmod 600) — modèle : [`config.example.toml`](./config.example.toml) |
@@ -857,12 +864,11 @@ pratique pour la CI.
 | `/etc/zer0-gw/gw.toml` | **passerelle** : upstreams + chemins autorisés (user `zer0-gw`) |
 | `/etc/zer0-gw/keys.managed` | clés déposées via `/provider add` (0600, jamais lisibles par l'agent) |
 | `/etc/zer0-gw/keys.env` | clés « style variable d'env » (injectées par systemd) |
-| `<projet>/data/memory.jsonl` | mémoire persistante |
-| `<projet>/data/conversation.jsonl` | historique de conversation (rechargé au démarrage) |
-| `<projet>/data/personas/` | personas (`/whoami`) — la persona fournie `zero-audit` s'installe avec `zer0 whoami add zero-audit personas/zero-audit.md` |
-| `<projet>/knowledge.db` | base de connaissance (SQLite + FTS5) |
-| `<projet>/base_connaissance/` | sources indexables (texte/markdown/tsv) |
-| `<projet>/knowledge.db` | base de connaissance (SQLite + FTS5) **+ table `public_apis`** |
+| `<données>/memory.jsonl` | mémoire persistante |
+| `<données>/conversation.jsonl` | historique de conversation (rechargé au démarrage) |
+| `<données>/personas/` | personas (`/whoami`) — la persona fournie `zero-audit` s'installe avec `zer0 whoami add zero-audit personas/zero-audit.md` |
+| `<données>/knowledge.db` | base de connaissance (SQLite + FTS5) **+ table `public_apis`** |
+| `<projet>/base_connaissance/` | sources indexables (texte/markdown/tsv) — en checkout source. Hors checkout : `<données>/base_connaissance/` |
 | `.zer0/project.toml` | surcharge par projet (provider, modèle, rôles, routes, prompt) |
 | `./music/` | dossier audio par défaut (`/radio`) |
 | `./mods/` | programmes fun copiés |

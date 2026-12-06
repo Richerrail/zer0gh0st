@@ -152,6 +152,8 @@ fn server_candidates() -> Vec<PathBuf> {
                 out.push(base.join("zer0gh0st").join("bin").join(name));
                 out.push(base.join("llama.cpp").join("build").join("bin").join(name));
                 out.push(base.join("llama.cpp").join(name));
+                // Chocolatey : shim dans `C:\ProgramData\chocolatey\bin`.
+                out.push(base.join("chocolatey").join("bin").join(name));
             }
         }
         if let Ok(home) = std::env::var("USERPROFILE") {
