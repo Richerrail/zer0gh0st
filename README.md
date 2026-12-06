@@ -428,6 +428,14 @@ zer0 kb embed status         # serveur, modèle, empreinte
 - Changer d'embedder **invalide les vecteurs existants** (ils sont rangés par
   identifiant) : réindexer avec `zer0 kb ingest <dir> --embed`.
 
+### Compatibilité de la base (schéma v2)
+
+Depuis la **0.9.7**, `knowledge.db` utilise le schéma **v2** (`documents` +
+`document_id`), migré automatiquement à la première ouverture. La migration est
+**forward-only** : un binaire antérieur (schéma v1) refuse une base déjà migrée
+avec « base créée par une version plus récente ». Sauvegarde `knowledge.db`
+avant tout retour à une version précédente.
+
 ### zer0CL — un shell dans le panneau
 
 ```bash

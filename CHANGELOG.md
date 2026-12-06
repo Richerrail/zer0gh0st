@@ -1,3 +1,20 @@
+## v0.9.7 — Base de connaissance normalisée et ingestion parallèle (2026-12-06)
+
+- **perf(knowledge)** : schéma SQLite **v2** — table `documents(id, source)`
+  + `knowledge(document_id, sujet, contenu)`, index `knowledge_document`.
+  Base **~22 % plus petite**, `GROUP BY`/déduplication **~5× plus rapides**.
+  Migration automatique v1 → v2 à la première ouverture.
+- **perf(knowledge)** : résolution groupée des `document_id` (paquets de 500)
+  et **lecture/découpage parallèles** en pipeline avec l'écriture SQLite.
+  Ingestion **10 à 13 % plus rapide** au global (bench apparié).
+- **perf(knowledge)** : writer dédié `zer0-kb-writer`, cache d'existence et
+  early-out pour l'indexation de l'historique de compaction.
+- **feat(http)** : retry/backoff des embeddings (408/429/5xx/timeouts,
+  `Retry-After` honoré, pas de retry sur 400/401/403).
+- **fix(tui)** : modal `/yolo`, saisie Windows, QuickEdit, rendu streamé borné.
+- **docs** : compatibility forward-only du schéma v2 signalée dans le README.
+- 471 tests lib + intégration au vert ; clippy `-D warnings` propre.
+
 ## v0.8.0 — Email configurable depuis la TUI (2026-11-20)
 
 - **feat(tui)** : nouvelle commande **`/zer0_mail`** (alias `/mail`) — un
