@@ -1095,6 +1095,9 @@ fn count_chunks(files: &[PathBuf]) -> usize {
 /// déjà commités au lieu de perdre toute l'ingestion (constaté : 40 min de
 /// calcul perdues d'un coup).
 const COMMIT_EVERY: usize = 25;
+/// Nombre de fichiers traités ensemble pour mutualiser les lots d'embeddings
+/// entre petits fichiers (borne la mémoire du lot).
+const FILE_WINDOW: usize = 32;
 
 pub async fn ingest_dir(dir: &Path, embed: bool) -> Result<IngestReport> {
     ingest_dir_with(dir, embed, &|_| {}).await
@@ -1198,81 +1201,115 @@ pub async fn ingest_dir_with(
     };
     let mut report = IngestReport::default();
 
-    for f in &files {
-        let Ok(text) = std::fs::read_to_string(f) else {
-            continue;
-        };
-        let source = canonical_source(&f.to_string_lossy());
-        // remplace les entrées précédentes de ce fichier (toute forme de chemin)
-        c.execute("DELETE FROM knowledge WHERE source = ?1", params![source])?;
-        // … y compris les anciennes formes non canoniques du même fichier
-        for old in legacy_source_forms(&source) {
-            if old != source {
-                c.execute("DELETE FROM knowledge WHERE source = ?1", params![old])?;
+    // Traite les fichiers par fenêtres : les chunks de plusieurs fichiers sont
+    // envoyés ensemble au provider. Sans cela, un corpus de petits fichiers
+    // (1 chunk/fichier) ne pouvait jamais utiliser la concurrence.
+    for window in files.chunks(FILE_WINDOW) {
+        struct Plan {
+            source: String,
+            sujet: String,
+            chunks: Vec<String>,
+        }
+        let mut plans: Vec<Plan> = Vec::new();
+        for f in window {
+            let Ok(text) = std::fs::read_to_string(f) else {
+                continue;
+            };
+            let source = canonical_source(&f.to_string_lossy());
+            // remplace les entrées précédentes de ce fichier (toute forme de chemin)
+            c.execute("DELETE FROM knowledge WHERE source = ?1", params![source])?;
+            // … y compris les anciennes formes non canoniques du même fichier
+            for old in legacy_source_forms(&source) {
+                if old != source {
+                    c.execute("DELETE FROM knowledge WHERE source = ?1", params![old])?;
+                }
             }
+
+            let sujet = f
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            report.files += 1;
+
+            let file_chunks: Vec<String> = chunks(&text, 1200)
+                .into_iter()
+                .filter(|ch| !ch.trim().is_empty())
+                .collect();
+            plans.push(Plan {
+                source,
+                sujet,
+                chunks: file_chunks,
+            });
         }
 
-        let sujet = f
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default();
-        report.files += 1;
-
-        let file_chunks: Vec<String> = chunks(&text, 1200)
-            .into_iter()
-            .filter(|ch| !ch.trim().is_empty())
-            .collect();
-        // Les embeddings (réseau) partent en parallèle borné ; les insertions
-        // SQLite restent sur la tâche courante, dans l'ordre des chunks.
+        let mut starts: Vec<usize> = Vec::with_capacity(plans.len());
+        let mut all_chunks: Vec<String> = Vec::new();
+        if embedder.is_some() {
+            for plan in &plans {
+                starts.push(all_chunks.len());
+                all_chunks.extend(plan.chunks.iter().cloned());
+            }
+        }
+        // Les embeddings (réseau) partent en lots concurrents sur toute la
+        // fenêtre ; les insertions SQLite restent sur la tâche courante.
         let embeddings = if embedder.is_some() {
-            embed_chunks(&file_chunks).await
+            embed_chunks(&all_chunks).await
         } else {
             Vec::new()
         };
-        for (idx, ch) in file_chunks.into_iter().enumerate() {
-            c.execute(
-                "INSERT INTO knowledge(sujet, contenu, source) VALUES (?1, ?2, ?3)",
-                params![sujet, ch, source],
-            )?;
-            let id = c.last_insert_rowid();
-            c.execute(
-                "INSERT INTO knowledge_fts(rowid, sujet, contenu) VALUES (?1, ?2, ?3)",
-                params![id, sujet, ch],
-            )?;
-            if let Some(emb) = &embedder {
-                // Ne JAMAIS avaler l'erreur : un chunk sans vecteur doit être
-                // compté et signalé (constat : 249 chunks, 32 vecteurs, succès
-                // affiché). Le chunk reste indexé en FTS5, ce n'est pas fatal.
-                match &embeddings[idx] {
-                    Ok(v) => {
-                        c.execute(
-                            "INSERT OR REPLACE INTO embeddings(knowledge_id, embedder, vector) VALUES (?1, ?2, ?3)",
-                            params![id, emb, f32_to_blob(v)],
-                        )?;
-                        report.embedded += 1;
-                    }
-                    Err(e) => {
-                        report.embed_failed += 1;
-                        if report.first_error.is_none() {
-                            report.first_error = Some(e.clone());
+        for (plan_idx, plan) in plans.into_iter().enumerate() {
+            let Plan {
+                source,
+                sujet,
+                chunks,
+            } = plan;
+            let start = starts.get(plan_idx).copied().unwrap_or(0);
+            for (chunk_idx, ch) in chunks.into_iter().enumerate() {
+                c.execute(
+                    "INSERT INTO knowledge(sujet, contenu, source) VALUES (?1, ?2, ?3)",
+                    params![sujet, ch, source],
+                )?;
+                let id = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO knowledge_fts(rowid, sujet, contenu) VALUES (?1, ?2, ?3)",
+                    params![id, sujet, ch],
+                )?;
+                if let Some(emb) = &embedder {
+                    // Ne JAMAIS avaler l'erreur : un chunk sans vecteur doit être
+                    // compté et signalé (constat : 249 chunks, 32 vecteurs, succès
+                    // affiché). Le chunk reste indexé en FTS5, ce n'est pas fatal.
+                    let embedding_idx = start + chunk_idx;
+                    match &embeddings[embedding_idx] {
+                        Ok(v) => {
+                            c.execute(
+                                "INSERT OR REPLACE INTO embeddings(knowledge_id, embedder, vector) VALUES (?1, ?2, ?3)",
+                                params![id, emb, f32_to_blob(v)],
+                            )?;
+                            report.embedded += 1;
+                        }
+                        Err(e) => {
+                            report.embed_failed += 1;
+                            if report.first_error.is_none() {
+                                report.first_error = Some(e.clone());
+                            }
                         }
                     }
                 }
+                report.chunks += 1;
+                if report.chunks.is_multiple_of(COMMIT_EVERY) {
+                    c.execute_batch("COMMIT")?;
+                    c.execute_batch("BEGIN")?;
+                }
+                // Un rapport **par chunk** : c'est l'appelant qui décide du rythme
+                // d'affichage (1 s en TTY, 5 % en pipe, 20 % dans la TUI). Signaler
+                // seulement tous les 5 % laissait l'écran muet plusieurs minutes au
+                // démarrage (constaté : « il n'y a rien à afficher »).
+                progress(IngestProgress {
+                    done: report.chunks,
+                    total,
+                    elapsed: started.elapsed(),
+                });
             }
-            report.chunks += 1;
-            if report.chunks.is_multiple_of(COMMIT_EVERY) {
-                c.execute_batch("COMMIT")?;
-                c.execute_batch("BEGIN")?;
-            }
-            // Un rapport **par chunk** : c'est l'appelant qui décide du rythme
-            // d'affichage (1 s en TTY, 5 % en pipe, 20 % dans la TUI). Signaler
-            // seulement tous les 5 % laissait l'écran muet plusieurs minutes au
-            // démarrage (constaté : « il n'y a rien à afficher »).
-            progress(IngestProgress {
-                done: report.chunks,
-                total,
-                elapsed: started.elapsed(),
-            });
         }
     }
     c.execute_batch("COMMIT")?;
