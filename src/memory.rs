@@ -343,6 +343,11 @@ pub fn sanitize_for_local_embedder(text: &str) -> Cow<'_, str> {
     Cow::Owned(compact)
 }
 
+/// Nombre de retries sur erreurs transitoires (0 = désactivé).
+fn embed_retry_max() -> u32 {
+    crate::util::env_u64("ZER0_EMBED_RETRY_MAX", 3, 0).min(6) as u32
+}
+
 /// Call an OpenAI-compatible `/embeddings` endpoint.
 pub async fn embed(text: &str) -> Result<Vec<f32>> {
     let (model, base_url, key) = embedding_target().await?;
@@ -355,11 +360,17 @@ pub async fn embed(text: &str) -> Result<Vec<f32>> {
         text.to_string()
     };
     let body = serde_json::json!({ "model": model, "input": payload });
-    let mut req = http_client::HTTP_CLIENT.post(&url).json(&body);
-    if let Some(k) = key {
-        req = req.bearer_auth(k);
-    }
-    let resp = req.send().await?;
+    let resp = http_client::send_with_retry(
+        || {
+            let mut req = http_client::HTTP_CLIENT.post(&url).json(&body);
+            if let Some(k) = &key {
+                req = req.bearer_auth(k.as_str());
+            }
+            req
+        },
+        embed_retry_max(),
+    )
+    .await?;
     if !resp.status().is_success() {
         let st = resp.status();
         let t = resp.text().await.unwrap_or_default();
@@ -400,11 +411,17 @@ pub async fn embed_batch(texts: &[String]) -> Result<Vec<Vec<f32>>> {
         texts.to_vec()
     };
     let body = serde_json::json!({ "model": model, "input": payload });
-    let mut req = http_client::HTTP_CLIENT.post(&url).json(&body);
-    if let Some(k) = key {
-        req = req.bearer_auth(k);
-    }
-    let resp = req.send().await?;
+    let resp = http_client::send_with_retry(
+        || {
+            let mut req = http_client::HTTP_CLIENT.post(&url).json(&body);
+            if let Some(k) = &key {
+                req = req.bearer_auth(k.as_str());
+            }
+            req
+        },
+        embed_retry_max(),
+    )
+    .await?;
     if !resp.status().is_success() {
         let st = resp.status();
         let t = resp.text().await.unwrap_or_default();
