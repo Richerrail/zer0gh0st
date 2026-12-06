@@ -80,12 +80,17 @@ impl Monitor {
             .map(|(pid, p)| (*pid, p.cpu_usage(), p.memory()))
             .filter(|(_, cpu, mem)| *cpu > 0.05 || *mem > 32 * 1024 * 1024)
             .collect();
-        ranked.sort_by(|a, b| {
+        let cmp = |a: &(sysinfo::Pid, f32, u64), b: &(sysinfo::Pid, f32, u64)| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| b.2.cmp(&a.2))
-        });
-        ranked.truncate(8);
+        };
+        if ranked.len() > 8 {
+            // O(n) au lieu d'un tri complet O(n log n) pour ne garder que 8.
+            ranked.select_nth_unstable_by(8, cmp);
+            ranked.truncate(8);
+        }
+        ranked.sort_by(cmp);
         let procs: Vec<Proc> = ranked
             .into_iter()
             .map(|(pid, cpu, mem)| Proc {

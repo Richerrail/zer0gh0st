@@ -80,7 +80,12 @@ pub fn scan_models_in(dir: &Path) -> Vec<(String, PathBuf)> {
     }
     let mut out = Vec::new();
     walk(dir, &mut out);
-    out.sort_by_key(|(id, _)| id.to_lowercase());
+    // Clé minuscule précalculée une fois (O(n)) au lieu d'être recalculée à
+    // chaque comparaison par `sort_by_key` (O(n log n)).
+    let mut keyed: Vec<(String, (String, PathBuf))> =
+        out.into_iter().map(|e| (e.0.to_lowercase(), e)).collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out: Vec<(String, PathBuf)> = keyed.into_iter().map(|(_, e)| e).collect();
     out.dedup_by(|a, b| a.0 == b.0);
     out
 }
