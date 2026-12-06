@@ -632,9 +632,13 @@ pub fn embeddings_set(provider: &str, model: &str) -> Result<Vec<String>> {
     let p =
         crate::providers::find(provider).ok_or_else(|| anyhow!("provider inconnu: {provider}"))?;
     let mut g = crate::config::load_global();
+    let warm_start = g.embeddings.as_ref().map(|e| e.warm_start).unwrap_or(false);
+    let idle_stop_minutes = g.embeddings.as_ref().and_then(|e| e.idle_stop_minutes);
     g.embeddings = Some(crate::config::EmbeddingConfig {
         provider: Some(p.id.clone()),
         model: Some(model.to_string()),
+        warm_start,
+        idle_stop_minutes,
     });
     crate::config::save_global(&g)?;
     let mut out = vec![format!("Embedder: {}/{model}", p.id)];

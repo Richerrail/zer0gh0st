@@ -732,6 +732,15 @@ pub async fn entry() -> Result<()> {
             read_write: true,
             code_exec: true,
         });
+        // Démarrage opt-in de l'embedder local, en arrière-plan. Les garde-fous
+        // (binaire, GGUF, RAM suffisante) sont dans `local::warm_start_embed_if_allowed`.
+        crate::local::touch_chat_activity();
+        tokio::spawn(async {
+            let _ = crate::local::warm_start_embed_if_allowed().await;
+        });
+        tokio::spawn(async {
+            crate::local::embed_idle_watchdog().await;
+        });
         return run_once(
             settings,
             system,
@@ -751,6 +760,15 @@ pub async fn entry() -> Result<()> {
         all_tools: all_tools.clone(),
         read_write: true,
         code_exec: cli.allow_exec,
+    });
+
+    // Démarrage opt-in de l'embedder local, en arrière-plan (non bloquant).
+    crate::local::touch_chat_activity();
+    tokio::spawn(async {
+        let _ = crate::local::warm_start_embed_if_allowed().await;
+    });
+    tokio::spawn(async {
+        crate::local::embed_idle_watchdog().await;
     });
 
     tui::run(

@@ -1060,6 +1060,10 @@ fn system_with_tools(base: &str, tools: &[ToolSpec]) -> String {
 }
 
 fn start_turn(app: &mut App, text: String, ui_tx: &UnboundedSender<UiEvent>) {
+    // Activité de chat : réarme la veille et relance l'embedder s'il avait été
+    // arrêté après inactivité (uniquement s'il a été lancé par zer0).
+    crate::local::touch_chat_activity();
+    crate::local::spawn_embed_restart_for_chat();
     // Effacer avant de lancer la tâche : Échap immédiatement après l'envoi
     // ne doit pas être effacé au démarrage asynchrone du tour.
     crate::cancel::clear();

@@ -15,7 +15,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
 
@@ -923,6 +924,77 @@ pub async fn embed_available() -> bool {
     up
 }
 
+static LAST_CHAT_SECS: AtomicU64 = AtomicU64::new(0);
+static STARTED_BY_US: AtomicBool = AtomicBool::new(false);
+static IDLE_STOPPED: AtomicBool = AtomicBool::new(false);
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Marque une activité de chat : réarme la veille et retient l'instant.
+pub fn touch_chat_activity() {
+    LAST_CHAT_SECS.store(now_secs(), Ordering::Relaxed);
+    IDLE_STOPPED.store(false, Ordering::Relaxed);
+}
+
+/// Relance l'embedder à l'envoi d'un message si `warm_start` est actif.
+///
+/// Non bloquant : la recherche de ce message retombe en FTS si le serveur
+/// n'est pas encore prêt ; le suivant en profite.
+pub fn spawn_embed_restart_for_chat() {
+    let enabled = crate::config::load_global()
+        .embeddings
+        .as_ref()
+        .map(|e| e.warm_start)
+        .unwrap_or(false);
+    if !enabled {
+        return;
+    }
+    tokio::spawn(async {
+        let _ = warm_start_embed_if_allowed().await;
+    });
+}
+
+/// Veille : arrête l'embedder **lancé par zer0** après N minutes sans chat.
+///
+/// Un serveur démarré par l'utilisateur n'est jamais arrêté (suivi par
+/// `STARTED_BY_US`). Le prochain message le relance en arrière-plan.
+pub async fn embed_idle_watchdog() {
+    let mut ticker = tokio::time::interval(Duration::from_secs(30));
+    loop {
+        ticker.tick().await;
+        let cfg = crate::config::load_global();
+        let Some(e) = cfg.embeddings else {
+            continue;
+        };
+        if !e.warm_start {
+            continue;
+        }
+        let idle_min = e.idle_stop_minutes.unwrap_or(5);
+        if idle_min == 0 {
+            continue;
+        }
+        if !STARTED_BY_US.load(Ordering::Relaxed) || IDLE_STOPPED.load(Ordering::Relaxed) {
+            continue;
+        }
+        let last = LAST_CHAT_SECS.load(Ordering::Relaxed);
+        if last == 0 {
+            continue;
+        }
+        if now_secs().saturating_sub(last) >= idle_min.saturating_mul(60) && stop_embed_if_owned() {
+            IDLE_STOPPED.store(true, Ordering::Relaxed);
+            crate::logging::log_info(
+                "embed_idle_stopped",
+                serde_json::json!({ "idle_min": idle_min }),
+            );
+        }
+    }
+}
+
 fn cleanup_stale_embed_pid() -> bool {
     let path = embed_pid_path();
     let Some(owned) = read_pid_at(&path) else {
@@ -1005,6 +1077,7 @@ démarrage : `zer0 kb embed stop` puis relancer pour les changer"
     let child = cmd
         .spawn()
         .with_context(|| format!("démarrage de {}", bin.display()))?;
+    STARTED_BY_US.store(true, Ordering::Relaxed);
     if let Some(pid) = child.id() {
         write_pid_at(&embed_pid_path(), pid);
     }
@@ -1026,16 +1099,79 @@ démarrage : `zer0 kb embed stop` puis relancer pour les changer"
     ))
 }
 
+/// Mémoire disponible en octets (sysinfo), si connue.
+fn available_memory_bytes() -> Option<u64> {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_memory();
+    let available = sys.available_memory();
+    if available == 0 {
+        None
+    } else {
+        Some(available)
+    }
+}
+
+/// Démarre l'embedder local en arrière-plan **si** l'utilisateur l'a demandé
+/// (`embeddings.warm_start = true`) et si les garde-fous sont respectés :
+/// `llama-server` + GGUF présents, RAM disponible suffisante (machine 4 Go
+/// incluse : sous le seuil, on ne démarre pas).
+pub async fn warm_start_embed_if_allowed() -> Option<String> {
+    let cfg = crate::config::load_global();
+    let e = cfg.embeddings?;
+    if !e.warm_start || e.provider.as_deref() != Some("local-embed") {
+        return None;
+    }
+    let model = e.model?;
+    // Déjà actif (lancé par nous ou par l'utilisateur) : ne rien faire.
+    if embed_available().await {
+        return None;
+    }
+    if server_bin().is_none() || !embed_model_path(&model).is_file() {
+        return None;
+    }
+    let min_mb: u64 = std::env::var("ZER0_EMBED_WARM_MIN_MB")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(2560);
+    if let Some(available) = available_memory_bytes() {
+        if available < min_mb.saturating_mul(1024 * 1024) {
+            crate::logging::log_warn(
+                "embed_warm_skip_low_memory",
+                serde_json::json!({
+                    "available_mb": available / (1024 * 1024),
+                    "min_mb": min_mb,
+                }),
+            );
+            return None;
+        }
+    }
+    match ensure_embed(Some(&model)).await {
+        Ok(msg) => {
+            crate::logging::log_info("embed_warm_started", serde_json::json!({ "model": model }));
+            Some(msg)
+        }
+        Err(err) => {
+            crate::logging::log_warn(
+                "embed_warm_failed",
+                serde_json::json!({ "error": err.to_string() }),
+            );
+            None
+        }
+    }
+}
+
 /// Arrête le serveur d'embedding **si c'est bien le nôtre**.
 pub fn stop_embed_if_owned() -> bool {
     cleanup_stale_embed_pid();
     let Some(owned) = read_pid_at(&embed_pid_path()) else {
         set_embed_probe(false);
+        STARTED_BY_US.store(false, Ordering::Relaxed);
         return false;
     };
     if !is_owned_llama(&owned) {
         let _ = std::fs::remove_file(embed_pid_path());
         set_embed_probe(false);
+        STARTED_BY_US.store(false, Ordering::Relaxed);
         return false;
     }
     let pid = owned.pid;
@@ -1060,6 +1196,7 @@ pub fn stop_embed_if_owned() -> bool {
     }
     let _ = std::fs::remove_file(embed_pid_path());
     set_embed_probe(false);
+    STARTED_BY_US.store(false, Ordering::Relaxed);
     true
 }
 

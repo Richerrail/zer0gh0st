@@ -167,6 +167,16 @@ pub struct EmbeddingConfig {
     pub provider: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    /// Démarre l'embedder local en arrière-plan au lancement (opt-in).
+    ///
+    /// Ignoré si `llama-server` ou le GGUF manquent, ou si la RAM disponible
+    /// est sous `ZER0_EMBED_WARM_MIN_MB` (2560 Mio par défaut).
+    #[serde(default)]
+    pub warm_start: bool,
+    /// Mode veille : arrête l'embedder après N minutes sans chat (défaut 5).
+    /// `0` désactive la veille. Ne stoppe que le serveur lancé par zer0.
+    #[serde(default)]
+    pub idle_stop_minutes: Option<u64>,
 }
 
 /// A user-defined provider, added with `zer0 provider add-custom`.
