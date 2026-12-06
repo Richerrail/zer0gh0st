@@ -6,6 +6,7 @@
 //! configuré (sinon FTS5 seul, et on le dit).
 
 use anyhow::{anyhow, Result};
+use futures_util::StreamExt;
 use rusqlite::{params, Connection};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -1099,6 +1100,77 @@ pub async fn ingest_dir(dir: &Path, embed: bool) -> Result<IngestReport> {
     ingest_dir_with(dir, embed, &|_| {}).await
 }
 
+/// Embeddings calculés simultanément pendant l'ingestion.
+///
+/// L'embedding est un appel réseau : le faire chunk par chunk laissait le CPU
+/// et le réseau inactifs entre chaque réponse. Borné pour ne pas saturer le
+/// provider ; `ZER0_EMBED_CONCURRENCY=1` rétablit l'ancien comportement.
+fn embed_concurrency() -> usize {
+    crate::util::env_u64("ZER0_EMBED_CONCURRENCY", 4, 1).clamp(1, 16) as usize
+}
+
+/// Nombre de chunks envoyés dans une même requête `/embeddings`.
+///
+/// `ZER0_EMBED_BATCH=1` rétablit une requête par chunk. Les providers
+/// OpenAI-compatibles acceptent généralement un tableau ; en cas de refus,
+/// `embed_chunks` retombe automatiquement sur des requêtes individuelles.
+fn embed_batch_size() -> usize {
+    crate::util::env_u64("ZER0_EMBED_BATCH", 8, 1).clamp(1, 64) as usize
+}
+
+/// Résultat d'embedding d'un chunk (vecteur ou message d'échec).
+type EmbedResult = std::result::Result<Vec<f32>, String>;
+
+/// Calcule les embeddings d'un fichier en concurrence bornée, puis les rend
+/// dans l'ordre des chunks (l'insertion SQLite reste déterministe).
+async fn embed_chunks(chunks: &[String]) -> Vec<EmbedResult> {
+    if chunks.is_empty() {
+        return Vec::new();
+    }
+    if chunks.len() == 1 {
+        return vec![crate::memory::embed(&chunks[0])
+            .await
+            .map_err(|e| format!("{e}"))];
+    }
+    let concurrency = embed_concurrency();
+    let batch_size = embed_batch_size();
+    let batches: Vec<(usize, Vec<String>)> = chunks
+        .chunks(batch_size)
+        .enumerate()
+        .map(|(i, batch)| (i, batch.to_vec()))
+        .collect();
+    let mut results: Vec<(usize, Vec<EmbedResult>)> =
+        futures_util::stream::iter(batches.into_iter().map(|(batch_idx, batch)| async move {
+            let mut out: Vec<EmbedResult> = Vec::with_capacity(batch.len());
+            if batch.len() == 1 {
+                out.push(
+                    crate::memory::embed(&batch[0])
+                        .await
+                        .map_err(|e| format!("{e}")),
+                );
+            } else {
+                match crate::memory::embed_batch(&batch).await {
+                    Ok(vectors) if vectors.len() == batch.len() => {
+                        out.extend(vectors.into_iter().map(Ok));
+                    }
+                    // Provider sans support du tableau, réponse partielle ou
+                    // erreur : on retombe sur les requêtes individuelles.
+                    _ => {
+                        for ch in &batch {
+                            out.push(crate::memory::embed(ch).await.map_err(|e| format!("{e}")));
+                        }
+                    }
+                }
+            }
+            (batch_idx, out)
+        }))
+        .buffer_unordered(concurrency)
+        .collect()
+        .await;
+    results.sort_by_key(|(i, _)| *i);
+    results.into_iter().flat_map(|(_, v)| v).collect()
+}
+
 /// Comme `ingest_dir`, en publiant l'avancement (`progress`) au fil de l'eau.
 pub async fn ingest_dir_with(
     dir: &Path,
@@ -1146,10 +1218,18 @@ pub async fn ingest_dir_with(
             .unwrap_or_default();
         report.files += 1;
 
-        for ch in chunks(&text, 1200) {
-            if ch.trim().is_empty() {
-                continue;
-            }
+        let file_chunks: Vec<String> = chunks(&text, 1200)
+            .into_iter()
+            .filter(|ch| !ch.trim().is_empty())
+            .collect();
+        // Les embeddings (réseau) partent en parallèle borné ; les insertions
+        // SQLite restent sur la tâche courante, dans l'ordre des chunks.
+        let embeddings = if embedder.is_some() {
+            embed_chunks(&file_chunks).await
+        } else {
+            Vec::new()
+        };
+        for (idx, ch) in file_chunks.into_iter().enumerate() {
             c.execute(
                 "INSERT INTO knowledge(sujet, contenu, source) VALUES (?1, ?2, ?3)",
                 params![sujet, ch, source],
@@ -1163,18 +1243,18 @@ pub async fn ingest_dir_with(
                 // Ne JAMAIS avaler l'erreur : un chunk sans vecteur doit être
                 // compté et signalé (constat : 249 chunks, 32 vecteurs, succès
                 // affiché). Le chunk reste indexé en FTS5, ce n'est pas fatal.
-                match crate::memory::embed(&ch).await {
+                match &embeddings[idx] {
                     Ok(v) => {
                         c.execute(
                             "INSERT OR REPLACE INTO embeddings(knowledge_id, embedder, vector) VALUES (?1, ?2, ?3)",
-                            params![id, emb, f32_to_blob(&v)],
+                            params![id, emb, f32_to_blob(v)],
                         )?;
                         report.embedded += 1;
                     }
                     Err(e) => {
                         report.embed_failed += 1;
                         if report.first_error.is_none() {
-                            report.first_error = Some(format!("{e}"));
+                            report.first_error = Some(e.clone());
                         }
                     }
                 }

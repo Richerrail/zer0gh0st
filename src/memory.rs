@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -239,8 +239,8 @@ pub fn embedder_id() -> Option<String> {
     Some(format!("{provider}/{model}"))
 }
 
-/// Call an OpenAI-compatible `/embeddings` endpoint.
-pub async fn embed(text: &str) -> Result<Vec<f32>> {
+/// Résout l'endpoint d'embedding : (modèle, base_url, clé).
+async fn embedding_target() -> Result<(String, String, Option<String>)> {
     let g = config::load_global();
     let e = g
         .embeddings
@@ -262,7 +262,12 @@ pub async fn embed(text: &str) -> Result<Vec<f32>> {
     // Même transport que le chat : passerelle si elle tourne (clé jamais dans
     // l'agent), sinon direct. Sinon l'embedding partait en direct → 401.
     let (base_url, key) = config::endpoint_for(&provider);
+    Ok((model, base_url, key))
+}
 
+/// Call an OpenAI-compatible `/embeddings` endpoint.
+pub async fn embed(text: &str) -> Result<Vec<f32>> {
+    let (model, base_url, key) = embedding_target().await?;
     let url = format!("{}/embeddings", base_url.trim_end_matches('/'));
     let body = serde_json::json!({ "model": model, "input": text });
     let mut req = http_client::HTTP_CLIENT.post(&url).json(&body);
@@ -286,6 +291,66 @@ pub async fn embed(text: &str) -> Result<Vec<f32>> {
         .iter()
         .filter_map(|x| x.as_f64().map(|f| f as f32))
         .collect())
+}
+
+/// Embeddings de plusieurs textes en **une seule requête** (`input` tableau).
+///
+/// Beaucoup de providers OpenAI-compatibles acceptent un tableau ; cela évite
+/// un aller-retour HTTP par chunk. L'ordre est reconstruit via `index` (ou la
+/// position) et vérifié contre la taille demandée.
+pub async fn embed_batch(texts: &[String]) -> Result<Vec<Vec<f32>>> {
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (model, base_url, key) = embedding_target().await?;
+    let url = format!("{}/embeddings", base_url.trim_end_matches('/'));
+    let body = serde_json::json!({ "model": model, "input": texts });
+    let mut req = http_client::HTTP_CLIENT.post(&url).json(&body);
+    if let Some(k) = key {
+        req = req.bearer_auth(k);
+    }
+    let resp = req.send().await?;
+    if !resp.status().is_success() {
+        let st = resp.status();
+        let t = resp.text().await.unwrap_or_default();
+        return Err(anyhow!(
+            "embeddings {st}: {}",
+            t.chars().take(160).collect::<String>()
+        ));
+    }
+    let v: serde_json::Value = resp.json().await?;
+    let arr = v["data"]
+        .as_array()
+        .ok_or_else(|| anyhow!("réponse d'embedding invalide"))?;
+    if arr.len() != texts.len() {
+        bail!(
+            "réponse d'embedding incomplète : {} vecteur(s) pour {} texte(s)",
+            arr.len(),
+            texts.len()
+        );
+    }
+    let mut out: Vec<Option<Vec<f32>>> = vec![None; texts.len()];
+    for (position, item) in arr.iter().enumerate() {
+        let index = item["index"]
+            .as_u64()
+            .map(|i| i as usize)
+            .unwrap_or(position);
+        if index >= out.len() {
+            bail!("index d'embedding hors bornes : {index}");
+        }
+        let embedding = item["embedding"]
+            .as_array()
+            .ok_or_else(|| anyhow!("réponse d'embedding invalide"))?;
+        out[index] = Some(
+            embedding
+                .iter()
+                .filter_map(|x| x.as_f64().map(|f| f as f32))
+                .collect(),
+        );
+    }
+    out.into_iter()
+        .map(|v| v.ok_or_else(|| anyhow!("réponse d'embedding incomplète")))
+        .collect()
 }
 
 // --------------------------------------------------------------------- save
