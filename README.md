@@ -213,7 +213,7 @@ Détail complet du modèle de menace : [`SAFETY.md`](./SAFETY.md).
 | **Telegram** | bot à distance : `/telegram on\|off` dans la TUI ; chat, **vocal** (Whisper), **fichiers**, `/progress`, `/exec on\|off`, `/shutdown`. **Long polling** (aucune exposition réseau). |
 | **Historique** | **conversation persistée** (JSONL) ; au démarrage = **nouvelle conversation** (l'ancienne est archivée, `--resume` pour reprendre) ; `/history`, `/new` ; **F6** liste/recharge les sessions |
 | **Sélection** | clic + glisser dans le chat/saisie → surbrillance + **copie presse-papier** auto |
-| **Contexte** | compaction automatique : budget = max(60 % du contexte, 4 000 tokens), via le rôle `utility` |
+| **Contexte** | compaction automatique : budget = 60 % du contexte, plafonné à 4 000 tokens (4 000 si contexte inconnu), via le rôle `utility` |
 | **Tâches** | liste Markdown `.zer0/tasks.md`, `claim/done`, boucle `/work` par sous-agent ; **porte d'honnêteté** : `done` refusé si un livrable mentionné est absent ou vide |
 | **Sous-agents** | `/ask`, `/review`, `/jev` en contexte isolé |
 | **0box** | débat code → reasoning → MAIN : MAIN **synthétise en texte** ; il n'ouvre les outils d'écriture que si le sujet demande explicitement un livrable |

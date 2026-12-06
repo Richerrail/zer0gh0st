@@ -337,4 +337,30 @@ mod tests {
         };
         assert!(render(&s).contains("indisponible"));
     }
+
+    #[test]
+    fn select_nth_keeps_the_same_top8_as_full_sort() {
+        let cmp = |a: &(usize, f32, u64), b: &(usize, f32, u64)| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.2.cmp(&a.2))
+        };
+        for n in [9usize, 50, 300, 1000] {
+            let base: Vec<(usize, f32, u64)> = (0..n)
+                .map(|i| (i, ((i * 37) % 1000) as f32, i as u64))
+                .collect();
+            let mut full = base.clone();
+            full.sort_by(cmp);
+            let expected: Vec<usize> = full.iter().take(8).map(|x| x.0).collect();
+
+            let mut selected = base;
+            if selected.len() > 8 {
+                selected.select_nth_unstable_by(8, cmp);
+                selected.truncate(8);
+            }
+            selected.sort_by(cmp);
+            let got: Vec<usize> = selected.iter().map(|x| x.0).collect();
+            assert_eq!(expected, got, "top 8 différent pour n={n}");
+        }
+    }
 }

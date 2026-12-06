@@ -371,11 +371,18 @@ fn is_owned_llama(pid: &OwnedPid) -> bool {
     }
     #[cfg(not(unix))]
     {
-        // Windows : ni `/proc` ni `kill -0` sans dépendance supplémentaire.
-        // Repli assumé sur le PID (comportement historique) — un PID réutilisé
-        // par un autre processus n'est pas détecté ici.
-        let _ = pid;
-        true
+        // Windows : vérifier que le PID existe **et** que son nom est bien un
+        // serveur llama. Sinon, un PID réutilisé par un autre programme pouvait
+        // être tué par `stop_if_owned` (fichier PID périmé).
+        let sys = sysinfo::System::new_all();
+        let Some(proc_) = sys.process(sysinfo::Pid::from_u32(pid.pid)) else {
+            return false;
+        };
+        proc_
+            .name()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .contains("llama")
     }
 }
 
@@ -1091,14 +1098,17 @@ fn clear_embed_stopped() {
 }
 
 fn total_memory_bytes() -> Option<u64> {
-    let mut sys = sysinfo::System::new();
-    sys.refresh_memory();
-    let total = sys.total_memory();
-    if total == 0 {
-        None
-    } else {
-        Some(total)
-    }
+    static TOTAL: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *TOTAL.get_or_init(|| {
+        let mut sys = sysinfo::System::new();
+        sys.refresh_memory();
+        let total = sys.total_memory();
+        if total == 0 {
+            None
+        } else {
+            Some(total)
+        }
+    })
 }
 
 /// Sur Linux ou sur une machine à faible RAM, on ne relance pas l'embedder
@@ -1599,6 +1609,19 @@ mod embed_tests {
         std::fs::write(sub.join(name), b"").unwrap();
         assert_eq!(find_in_dir(&dir, name, 3), Some(sub.join(name)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn foreign_pid_is_not_owned_llama() {
+        // Le processus de test n'est pas un serveur llama : il ne doit jamais
+        // être considéré comme « notre » serveur (protection contre un PID
+        // réutilisé).
+        let owned = OwnedPid {
+            pid: std::process::id(),
+            starttime: None,
+        };
+        assert!(!is_owned_llama(&owned));
     }
 
     #[test]
