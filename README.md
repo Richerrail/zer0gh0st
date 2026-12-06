@@ -435,6 +435,11 @@ zer0 kb embed status         # serveur, modèle, empreinte
   l'embedder **lancé par zer0** après N minutes sans chat. Un serveur démarré
   manuellement (`kb embed start`) n'est jamais arrêté. Le message suivant le
   relance en arrière-plan.
+- **Garde-fou mémoire dynamique** : si la RAM libre tombe sous
+  `ZER0_EMBED_MIN_AVAILABLE_MB` (1024 Mio par défaut) — compilation, autre
+  charge — zer0 interrompt le démarrage ou arrête son embedder. Il ne revient
+  qu'à un message suivant, et seulement si la RAM repasse au-dessus de
+  `ZER0_EMBED_WARM_MIN_MB` (2560 Mio).
 
 ### Compatibilité de la base (schéma v2)
 

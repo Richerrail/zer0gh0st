@@ -964,9 +964,29 @@ pub fn spawn_embed_restart_for_chat() {
 /// Un serveur démarré par l'utilisateur n'est jamais arrêté (suivi par
 /// `STARTED_BY_US`). Le prochain message le relance en arrière-plan.
 pub async fn embed_idle_watchdog() {
-    let mut ticker = tokio::time::interval(Duration::from_secs(30));
+    let mut ticker = tokio::time::interval(Duration::from_secs(10));
     loop {
         ticker.tick().await;
+        // Protection mémoire prioritaire : même hors veille, si la RAM libre
+        // tombe sous le plancher (compilation, autre charge), on arrête
+        // l'embedder que zer0 a lancé.
+        if STARTED_BY_US.load(Ordering::Relaxed) {
+            if let Some(available) = available_memory_bytes() {
+                let floor = min_available_bytes();
+                if available < floor {
+                    if stop_embed_if_owned() {
+                        crate::logging::log_warn(
+                            "embed_low_memory_stopped",
+                            serde_json::json!({
+                                "available_mb": available / (1024 * 1024),
+                                "min_mb": floor / (1024 * 1024),
+                            }),
+                        );
+                    }
+                    continue;
+                }
+            }
+        }
         let cfg = crate::config::load_global();
         let Some(e) = cfg.embeddings else {
             continue;
@@ -1074,7 +1094,7 @@ démarrage : `zer0 kb embed stop` puis relancer pour les changer"
             cmd.stderr(Stdio::null());
         }
     }
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("démarrage de {}", bin.display()))?;
     STARTED_BY_US.store(true, Ordering::Relaxed);
@@ -1091,8 +1111,29 @@ démarrage : `zer0 kb embed stop` puis relancer pour les changer"
                 threads
             ));
         }
+        // Le chargement du modèle fait monter la RAM (surtout en parallèle
+        // d'une compilation) : si le plancher est franchi, on abandonne.
+        if let Some(available) = available_memory_bytes() {
+            let floor = min_available_bytes();
+            if available < floor {
+                let _ = child.kill().await;
+                let _ = std::fs::remove_file(embed_pid_path());
+                set_embed_probe(false);
+                STARTED_BY_US.store(false, Ordering::Relaxed);
+                return Err(anyhow!(
+                    "démarrage de l'embedder annulé : mémoire insuffisante \
+                     ({} Mio libres < {} Mio)",
+                    available / (1024 * 1024),
+                    floor / (1024 * 1024)
+                ));
+            }
+        }
         tokio::time::sleep(Duration::from_millis(400)).await;
     }
+    let _ = child.kill().await;
+    let _ = std::fs::remove_file(embed_pid_path());
+    set_embed_probe(false);
+    STARTED_BY_US.store(false, Ordering::Relaxed);
     Err(anyhow!(
         "serveur d'embedding muet après 90 s — journal : {}",
         embed_log_path().display()
@@ -1109,6 +1150,16 @@ fn available_memory_bytes() -> Option<u64> {
     } else {
         Some(available)
     }
+}
+
+/// Plancher de mémoire à préserver pendant le chargement/la compilation.
+/// Sous ce seuil, on n'insiste pas : on annule/arrête l'embedder.
+fn min_available_bytes() -> u64 {
+    std::env::var("ZER0_EMBED_MIN_AVAILABLE_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(1024)
+        .saturating_mul(1024 * 1024)
 }
 
 /// Démarre l'embedder local en arrière-plan **si** l'utilisateur l'a demandé
