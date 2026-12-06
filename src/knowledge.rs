@@ -7,7 +7,7 @@
 
 use anyhow::{anyhow, Result};
 use futures_util::StreamExt;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -57,7 +57,7 @@ pub struct Hit {
 }
 
 /// Version du schéma SQLite (`PRAGMA user_version`).
-const KB_SCHEMA_VERSION: i64 = 1;
+const KB_SCHEMA_VERSION: i64 = 2;
 
 /// Normalise une `source` pour que le même fichier ne soit jamais indexé
 /// deux fois sous deux formes différentes (absolu vs relatif, `./`, `../`,
@@ -148,48 +148,42 @@ fn legacy_source_forms(canon: &str) -> Vec<String> {
 /// le groupe gardé est renommé sous sa forme canonique. Retourne le nombre
 /// de sources supprimées/renommées.
 pub fn dedupe_sources_on(c: &Connection) -> Result<usize> {
-    // Une seule requête pour les sources et leur id maximal : l'ancienne
-    // version faisait un `SELECT MAX(id)` **par source** (N+1).
-    let mut stmt = c.prepare("SELECT source, MAX(id) FROM knowledge GROUP BY source")?;
-    let sources: Vec<(String, i64)> = stmt
+    // Une seule requête pour les documents et leur id.
+    let mut stmt = c.prepare("SELECT id, source FROM documents")?;
+    let docs: Vec<(i64, String)> = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     drop(stmt);
 
-    // Groupe par forme canonique, en conservant l'id maximal de chaque source.
-    let mut groups: std::collections::HashMap<String, Vec<(String, i64)>> =
+    let mut groups: std::collections::HashMap<String, Vec<(i64, String)>> =
         std::collections::HashMap::new();
-    for (src, max_id) in sources {
+    for (id, src) in docs {
         groups
             .entry(canonical_source(&src))
             .or_default()
-            .push((src, max_id));
+            .push((id, src));
     }
 
     let mut changed = 0usize;
     for (canon, group) in &groups {
-        if group.len() == 1 && group[0].0 == *canon {
+        if group.len() == 1 && group[0].1 == *canon {
             continue;
         }
-        // Groupe le plus récent = max(id) le plus élevé.
-        let Some(keep) = group
-            .iter()
-            .max_by_key(|(_, max_id)| *max_id)
-            .map(|(src, _)| src.clone())
-        else {
+        let Some((keep_id, keep_src)) = group.iter().max_by_key(|(id, _)| *id).cloned() else {
             continue;
         };
-        for (src, _) in group {
-            if src == &keep {
+        for (id, _) in group {
+            if *id == keep_id {
                 continue;
             }
-            c.execute("DELETE FROM knowledge WHERE source = ?1", params![src])?;
+            c.execute("DELETE FROM knowledge WHERE document_id = ?1", params![id])?;
+            c.execute("DELETE FROM documents WHERE id = ?1", params![id])?;
             changed += 1;
         }
-        if keep != *canon {
+        if keep_src != *canon {
             c.execute(
-                "UPDATE knowledge SET source = ?1 WHERE source = ?2",
-                params![canon, keep],
+                "UPDATE documents SET source = ?1 WHERE id = ?2",
+                params![canon, keep_id],
             )?;
             changed += 1;
         }
@@ -199,9 +193,6 @@ pub fn dedupe_sources_on(c: &Connection) -> Result<usize> {
             "INSERT INTO knowledge_fts(knowledge_fts) VALUES('rebuild')",
             [],
         )?;
-        // Les sources ont été renommées : l'état par source n'est plus fiable.
-        // Un dedupe est rare ; forcer une ré-ingestion est plus sûr que de
-        // risquer de sauter un fichier mal indexé.
         c.execute("DELETE FROM ingest_state", [])?;
         invalidate_history_cache();
     }
@@ -221,13 +212,15 @@ pub fn source_exists(src: &str) -> bool {
 /// Supprime les chunks dont la source n'existe plus, puis reconstruit le FTS.
 /// `exists` est injecté pour être testable sans disque réel.
 pub fn purge_missing_on<F: Fn(&str) -> bool>(c: &Connection, exists: F) -> Result<usize> {
-    let mut stmt = c.prepare("SELECT DISTINCT source FROM knowledge")?;
-    let sources: Vec<String> = stmt
-        .query_map([], |r| r.get::<_, String>(0))?
+    let mut stmt = c.prepare("SELECT id, source FROM documents")?;
+    let docs: Vec<(i64, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let missing: Vec<String> = sources.into_iter().filter(|s| !exists(s)).collect();
-    for src in &missing {
-        c.execute("DELETE FROM knowledge WHERE source = ?1", params![src])?;
+    drop(stmt);
+    let missing: Vec<(i64, String)> = docs.into_iter().filter(|(_, s)| !exists(s)).collect();
+    for (id, src) in &missing {
+        c.execute("DELETE FROM knowledge WHERE document_id = ?1", params![id])?;
+        c.execute("DELETE FROM documents WHERE id = ?1", params![id])?;
         c.execute("DELETE FROM ingest_state WHERE source = ?1", params![src])?;
     }
     // Les fichiers vides n'ont aucune ligne `knowledge` mais peuvent avoir un
@@ -260,10 +253,21 @@ pub fn purge_missing() -> Result<usize> {
 /// Retire toutes les sources dont le chemin **contient** `pattern`.
 pub fn drop_source_on(c: &Connection, pattern: &str) -> Result<usize> {
     let pat = format!("%{}%", pattern.trim());
-    let n = c.execute("DELETE FROM knowledge WHERE source LIKE ?1", params![pat])?;
+    let mut stmt = c.prepare("SELECT id, source FROM documents WHERE source LIKE ?1")?;
+    let docs: Vec<(i64, String)> = stmt
+        .query_map(params![&pat], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
+    let mut n = 0usize;
+    for (id, _src) in docs {
+        n += c.execute("DELETE FROM knowledge WHERE document_id = ?1", params![id])?;
+        c.execute("DELETE FROM documents WHERE id = ?1", params![id])?;
+    }
+    // Nettoie aussi les états d'ingestion correspondants, même orphelins
+    // (fichier vide jamais indexé, ou déjà supprimé de `documents`).
     c.execute(
         "DELETE FROM ingest_state WHERE source LIKE ?1",
-        params![pat],
+        params![&pat],
     )?;
     invalidate_history_cache();
     if n > 0 {
@@ -378,6 +382,86 @@ pub(crate) fn open() -> Result<Connection> {
     Ok(c)
 }
 
+/// Retourne l'id du document pour cette source, en le créant si nécessaire.
+///
+/// `UPSERT ... RETURNING` fait la création et la lecture en une seule requête :
+/// l'ancienne version enchaînait `INSERT` puis `SELECT`, soit deux allers-retours
+/// SQLite par fichier ingéré.
+fn document_id_for(c: &Connection, source: &str) -> Result<i64> {
+    let source = canonical_source(source);
+    c.prepare_cached(
+        "INSERT INTO documents(source) VALUES (?1)
+         ON CONFLICT(source) DO UPDATE SET source = excluded.source
+         RETURNING id",
+    )?
+    .query_row(params![&source], |r| r.get(0))
+    .map_err(Into::into)
+}
+
+fn existing_document_id(c: &Connection, source: &str) -> Option<i64> {
+    c.query_row(
+        "SELECT id FROM documents WHERE source = ?1",
+        params![source],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
+/// Résout en masse les `document_id` des sources à ingérer.
+///
+/// L'ingestion appelait `document_id_for` par fichier, soit deux allers-retours
+/// SQLite chacun. Ici on lit les ids existants par paquets, on insère les
+/// manquants en un `INSERT` multi-lignes, puis on relit une seule fois : le
+/// coût passe de O(fichiers) requêtes à O(fichiers / 500).
+/// Lit les ids des sources données et les ajoute à `ids`.
+fn read_document_ids(c: &Connection, part: &[&str], ids: &mut HashMap<String, i64>) -> Result<()> {
+    if part.is_empty() {
+        return Ok(());
+    }
+    let placeholders = vec!["?"; part.len()].join(",");
+    let sql = format!("SELECT id, source FROM documents WHERE source IN ({placeholders})");
+    let mut stmt = c.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(part.iter().copied()), |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (id, source) = row?;
+        ids.insert(source, id);
+    }
+    Ok(())
+}
+
+fn resolve_document_ids(c: &Connection, sources: &[&str]) -> Result<HashMap<String, i64>> {
+    const BATCH: usize = 500;
+    let mut ids: HashMap<String, i64> = HashMap::new();
+
+    for part in sources.chunks(BATCH) {
+        read_document_ids(c, part, &mut ids)?;
+    }
+
+    // Uniquement les sources absentes, sans doublon.
+    let mut missing: Vec<&str> = sources
+        .iter()
+        .copied()
+        .filter(|s| !ids.contains_key(*s))
+        .collect();
+    missing.sort_unstable();
+    missing.dedup();
+
+    for part in missing.chunks(BATCH) {
+        let values = vec!["(?)"; part.len()].join(",");
+        let sql =
+            format!("INSERT INTO documents(source) VALUES {values} ON CONFLICT(source) DO NOTHING");
+        c.prepare(&sql)?
+            .execute(params_from_iter(part.iter().copied()))?;
+    }
+    for part in missing.chunks(BATCH) {
+        read_document_ids(c, part, &mut ids)?;
+    }
+
+    Ok(ids)
+}
+
 /// Récupère une base historique restée dans le checkout quand la base courante
 /// est vide.
 ///
@@ -412,8 +496,15 @@ fn import_legacy_if_empty(c: &Connection, current: &Path) {
         .unwrap_or(0);
     if imported > 0 {
         let _ = c.execute(
-            "INSERT INTO knowledge (sujet, contenu, source)
-             SELECT sujet, contenu, source FROM legacy.knowledge",
+            "INSERT OR IGNORE INTO documents(source)
+             SELECT DISTINCT source FROM legacy.knowledge",
+            [],
+        );
+        let _ = c.execute(
+            "INSERT INTO knowledge (sujet, contenu, document_id)
+             SELECT l.sujet, l.contenu, d.id
+             FROM legacy.knowledge l
+             JOIN documents d ON d.source = l.source",
             [],
         );
         let _ = c.execute(
@@ -432,17 +523,51 @@ fn import_legacy_if_empty(c: &Connection, current: &Path) {
 }
 
 /// Refuse d'écrire dans une base créée par un binaire plus récent.
+fn column_names(c: &Connection, table: &str) -> Result<Vec<String>> {
+    let mut stmt = c.prepare(&format!("PRAGMA table_info({table})"))?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
+/// Migre `knowledge(source TEXT)` vers `documents` + `document_id`.
+fn migrate_documents(c: &Connection) -> Result<()> {
+    let cols = column_names(c, "knowledge")?;
+    let has_source = cols.iter().any(|c| c == "source");
+    let has_doc = cols.iter().any(|c| c == "document_id");
+    if has_source && !has_doc {
+        c.execute_batch("ALTER TABLE knowledge ADD COLUMN document_id INTEGER")?;
+    }
+    if has_source {
+        c.execute_batch(
+            "INSERT OR IGNORE INTO documents(source)
+             SELECT DISTINCT source FROM knowledge
+             WHERE source IS NOT NULL AND source <> '';
+             UPDATE knowledge SET document_id = (
+                 SELECT id FROM documents WHERE documents.source = knowledge.source
+             ) WHERE document_id IS NULL;
+             DROP INDEX IF EXISTS knowledge_source;",
+        )?;
+        c.execute_batch("ALTER TABLE knowledge DROP COLUMN source")?;
+    }
+    c.execute_batch("CREATE INDEX IF NOT EXISTS knowledge_document ON knowledge(document_id)")?;
+    Ok(())
+}
+
 fn init(c: &Connection) -> Result<()> {
     c.execute_batch(
         "PRAGMA journal_mode=WAL;
          PRAGMA synchronous=NORMAL;
-         CREATE TABLE IF NOT EXISTS knowledge(
-             id      INTEGER PRIMARY KEY,
-             sujet   TEXT NOT NULL,
-             contenu TEXT NOT NULL,
-             source  TEXT NOT NULL
+         CREATE TABLE IF NOT EXISTS documents(
+             id     INTEGER PRIMARY KEY,
+             source TEXT NOT NULL UNIQUE
          );
-         CREATE INDEX IF NOT EXISTS knowledge_source ON knowledge(source);
+         CREATE TABLE IF NOT EXISTS knowledge(
+             id          INTEGER PRIMARY KEY,
+             document_id INTEGER,
+             sujet       TEXT NOT NULL,
+             contenu     TEXT NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS embeddings(
              knowledge_id INTEGER PRIMARY KEY,
              embedder     TEXT NOT NULL,
@@ -492,6 +617,7 @@ fn init(c: &Connection) -> Result<()> {
              DELETE FROM embeddings WHERE knowledge_id = OLD.id;
          END;",
     )?;
+    migrate_documents(c)?;
     // Initialise le compteur une seule fois (bases existantes créées avant lui).
     let meta_ready: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM embedding_cache_meta WHERE id = 1)",
@@ -1021,9 +1147,10 @@ fn fts_search(c: &Connection, query: &str, limit: usize) -> Result<Vec<Hit>> {
             return Ok(Vec::new());
         }
         let mut stmt = c.prepare(
-            "SELECT k.id, k.sujet, k.contenu, k.source, bm25(knowledge_fts) AS rank
+            "SELECT k.id, k.sujet, k.contenu, d.source, bm25(knowledge_fts) AS rank
              FROM knowledge_fts
              JOIN knowledge k ON k.id = knowledge_fts.rowid
+             JOIN documents d ON d.id = k.document_id
              WHERE knowledge_fts MATCH ?1
              ORDER BY rank
              LIMIT ?2",
@@ -1049,8 +1176,10 @@ fn fts_search(c: &Connection, query: &str, limit: usize) -> Result<Vec<Hit>> {
 fn like_search(c: &Connection, query: &str, limit: usize) -> Result<Vec<Hit>> {
     let pat = format!("%{}%", query);
     let mut stmt = c.prepare(
-        "SELECT id, sujet, contenu, source FROM knowledge
-         WHERE contenu LIKE ?1 OR sujet LIKE ?1 LIMIT ?2",
+        "SELECT k.id, k.sujet, k.contenu, d.source
+         FROM knowledge k
+         JOIN documents d ON d.id = k.document_id
+         WHERE k.contenu LIKE ?1 OR k.sujet LIKE ?1 LIMIT ?2",
     )?;
     let rows = stmt.query_map(params![pat, limit as i64], |r| {
         Ok(Hit {
@@ -1195,9 +1324,12 @@ fn search_blocking(
                 for (id, s) in vec_scores.into_iter().take(limit) {
                     if let Some(h) = hits.iter_mut().find(|h| h.id == id) {
                         h.score = (h.score + s).max(h.score);
-                    } else if let Ok(mut stmt) =
-                        c.prepare("SELECT id, sujet, contenu, source FROM knowledge WHERE id = ?1")
-                    {
+                    } else if let Ok(mut stmt) = c.prepare(
+                        "SELECT k.id, k.sujet, k.contenu, d.source
+                         FROM knowledge k
+                         JOIN documents d ON d.id = k.document_id
+                         WHERE k.id = ?1",
+                    ) {
                         if let Ok(r) = stmt.query_row(params![id], |r| {
                             Ok(Hit {
                                 id: r.get(0)?,
@@ -1467,9 +1599,40 @@ fn ingest_chunk_budget() -> usize {
     crate::util::env_u64("ZER0_INGEST_CHUNKS", 256, 16).clamp(16, 2048) as usize
 }
 
+/// Un fichier lu et découpé, prêt à être écrit. La lecture/découpage se fait
+/// hors de la boucle d'écriture SQLite pour que les deux se chevauchent.
+struct PreparedFile {
+    source: String,
+    mtime: i64,
+    size: i64,
+    sujet: String,
+    chunks: Vec<String>,
+}
+
+/// Lit un fichier et le découpe. Retourne `None` si la lecture échoue : le
+/// fichier est simplement ignoré, comme avant.
+fn prepare_file(path: &Path, source: String, mtime: i64, size: i64) -> Option<PreparedFile> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let sujet = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let parts: Vec<String> = chunks(&text, CHUNK_BYTES)
+        .into_iter()
+        .filter(|ch| !ch.trim().is_empty())
+        .collect();
+    Some(PreparedFile {
+        source,
+        mtime,
+        size,
+        sujet,
+        chunks: parts,
+    })
+}
+
 /// Un chunk en attente d'embedding/insertion.
 struct WaveChunk {
-    source: String,
+    document_id: i64,
     sujet: String,
     text: String,
 }
@@ -1637,14 +1800,14 @@ async fn flush_wave(
     // Instructions exécutées une fois par chunk : on les prépare une seule fois
     // par vague. `prepare_cached` les garde aussi d'une vague à l'autre.
     let mut stmt_knowledge =
-        c.prepare_cached("INSERT INTO knowledge(sujet, contenu, source) VALUES (?1, ?2, ?3)")?;
+        c.prepare_cached("INSERT INTO knowledge(document_id, sujet, contenu) VALUES (?1, ?2, ?3)")?;
     let mut stmt_fts =
         c.prepare_cached("INSERT INTO knowledge_fts(rowid, sujet, contenu) VALUES (?1, ?2, ?3)")?;
     let mut stmt_emb = c.prepare_cached(
         "INSERT OR REPLACE INTO embeddings(knowledge_id, embedder, vector) VALUES (?1, ?2, ?3)",
     )?;
     for (idx, item) in wave.iter().enumerate() {
-        stmt_knowledge.execute(params![&item.sujet, &item.text, &item.source])?;
+        stmt_knowledge.execute(params![item.document_id, &item.sujet, &item.text])?;
         let id = c.last_insert_rowid();
         stmt_fts.execute(params![id, &item.sujet, &item.text])?;
         if let Some(emb) = embedder {
@@ -1754,64 +1917,86 @@ pub async fn ingest_dir_with(
     let mut failed_ids: Vec<i64> = Vec::new();
     let mut pending_states: Vec<(String, IngestStateRow)> = Vec::new();
 
-    for (path, source, mtime, size) in &jobs {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        // remplace les entrées précédentes de ce fichier (toute forme de chemin)
-        {
-            let mut del = c.prepare_cached("DELETE FROM knowledge WHERE source = ?1")?;
-            del.execute(params![source])?;
-            // … y compris les anciennes formes non canoniques du même fichier
-            for old in legacy_source_forms(source) {
-                if old != *source {
-                    del.execute(params![old])?;
-                    c.execute("DELETE FROM ingest_state WHERE source = ?1", params![old])?;
+    // Résolution groupée des document_id : le coût ne dépend plus du nombre
+    // de fichiers mais du nombre de paquets de 500.
+    let job_sources: Vec<&str> = jobs.iter().map(|(_, s, _, _)| s.as_str()).collect();
+    let doc_ids = resolve_document_ids(&c, &job_sources)?;
+
+    // Lecture + découpage en parallèle, écriture SQLite séquentielle (SQLite
+    // n'autorise qu'un seul writer). Le découpage chevauche ainsi les inserts.
+    const READ_BATCH: usize = 128;
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8);
+
+    for batch in jobs.chunks(READ_BATCH) {
+        let mut prepared: Vec<Option<PreparedFile>> = (0..batch.len()).map(|_| None).collect();
+        let per = batch.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (slots, part) in prepared.chunks_mut(per).zip(batch.chunks(per)) {
+                scope.spawn(move || {
+                    for (slot, (path, source, mtime, size)) in slots.iter_mut().zip(part) {
+                        *slot = prepare_file(path, source.clone(), *mtime, *size);
+                    }
+                });
+            }
+        });
+
+        for item in prepared.into_iter().flatten() {
+            let document_id = *doc_ids
+                .get(&item.source)
+                .ok_or_else(|| anyhow!("document_id manquant pour {}", item.source))?;
+            // remplace les entrées précédentes de ce fichier (toute forme de chemin)
+            {
+                let mut del = c.prepare_cached("DELETE FROM knowledge WHERE document_id = ?1")?;
+                del.execute(params![document_id])?;
+                // … y compris les anciennes formes non canoniques du même fichier
+                for old in legacy_source_forms(&item.source) {
+                    if old != item.source {
+                        if let Some(id) = existing_document_id(&c, &old) {
+                            del.execute(params![id])?;
+                            c.execute("DELETE FROM documents WHERE id = ?1", params![id])?;
+                        }
+                        c.execute("DELETE FROM ingest_state WHERE source = ?1", params![old])?;
+                    }
                 }
             }
-        }
 
-        let sujet = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default();
-        report.files += 1;
-
-        let mut file_chunks = 0usize;
-        for ch in chunks(&text, CHUNK_BYTES) {
-            if ch.trim().is_empty() {
-                continue;
+            report.files += 1;
+            let mut file_chunks = 0usize;
+            for ch in item.chunks {
+                file_chunks += 1;
+                wave.push(WaveChunk {
+                    document_id,
+                    sujet: item.sujet.clone(),
+                    text: ch,
+                });
+                if wave.len() >= budget {
+                    flush_wave(
+                        &mut c,
+                        &mut wave,
+                        &embedder,
+                        &mut failed_ids,
+                        &mut report,
+                        progress,
+                        total,
+                        started,
+                    )
+                    .await?;
+                }
             }
-            file_chunks += 1;
-            wave.push(WaveChunk {
-                source: source.clone(),
-                sujet: sujet.clone(),
-                text: ch,
-            });
-            if wave.len() >= budget {
-                flush_wave(
-                    &mut c,
-                    &mut wave,
-                    &embedder,
-                    &mut failed_ids,
-                    &mut report,
-                    progress,
-                    total,
-                    started,
-                )
-                .await?;
-            }
-        }
 
-        pending_states.push((
-            source.clone(),
-            IngestStateRow {
-                mtime_ns: *mtime,
-                size: *size,
-                embedder: embedder.clone(),
-                chunks: file_chunks,
-            },
-        ));
+            pending_states.push((
+                item.source,
+                IngestStateRow {
+                    mtime_ns: item.mtime,
+                    size: item.size,
+                    embedder: embedder.clone(),
+                    chunks: file_chunks,
+                },
+            ));
+        }
     }
     flush_wave(
         &mut c,
@@ -1897,15 +2082,20 @@ pub async fn add(source: &str, sujet: &str, text: &str, embed: bool) -> Result<(
     tokio::task::spawn_blocking(move || -> Result<()> {
         let c = open()?;
         c.execute_batch("BEGIN")?;
-        c.execute("DELETE FROM knowledge WHERE source = ?1", params![source])?;
+        let document_id = document_id_for(&c, &source)?;
+        c.execute(
+            "DELETE FROM knowledge WHERE document_id = ?1",
+            params![document_id],
+        )?;
         // Une source ajoutée manuellement ne doit plus être considérée comme
         // « inchangée » par une future ingestion de fichiers.
         c.execute(
             "DELETE FROM ingest_state WHERE source = ?1",
             params![source],
         )?;
-        let mut stmt_knowledge =
-            c.prepare_cached("INSERT INTO knowledge(sujet, contenu, source) VALUES (?1, ?2, ?3)")?;
+        let mut stmt_knowledge = c.prepare_cached(
+            "INSERT INTO knowledge(document_id, sujet, contenu) VALUES (?1, ?2, ?3)",
+        )?;
         let mut stmt_fts = c.prepare_cached(
             "INSERT INTO knowledge_fts(rowid, sujet, contenu) VALUES (?1, ?2, ?3)",
         )?;
@@ -1913,7 +2103,7 @@ pub async fn add(source: &str, sujet: &str, text: &str, embed: bool) -> Result<(
             "INSERT OR REPLACE INTO embeddings(knowledge_id, embedder, vector) VALUES (?1, ?2, ?3)",
         )?;
         for (i, ch) in parts.iter().enumerate() {
-            stmt_knowledge.execute(params![sujet, ch, source])?;
+            stmt_knowledge.execute(params![document_id, sujet, ch])?;
             let id = c.last_insert_rowid();
             stmt_fts.execute(params![id, sujet, ch])?;
             if let (Some(e), Some(v)) = (&embedder, vectors.get(i).and_then(|v| v.as_ref())) {
@@ -2050,7 +2240,7 @@ fn add_many_on(
         let unknown: Vec<&String> = sources.iter().filter(|s| !guard.contains_key(*s)).collect();
         for batch in unknown.chunks(500) {
             let placeholders = vec!["?"; batch.len()].join(",");
-            let sql = format!("SELECT source FROM knowledge WHERE source IN ({placeholders})");
+            let sql = format!("SELECT source FROM documents WHERE source IN ({placeholders})");
             let mut stmt = c.prepare(&sql)?;
             let rows = stmt.query_map(
                 rusqlite::params_from_iter(batch.iter().map(|s| s.as_str())),
@@ -2068,30 +2258,39 @@ fn add_many_on(
         }
     }
 
-    let mut del = c.prepare_cached("DELETE FROM knowledge WHERE source = ?1")?;
+    let mut del = c.prepare_cached("DELETE FROM knowledge WHERE document_id = ?1")?;
     let mut del_state = c.prepare_cached("DELETE FROM ingest_state WHERE source = ?1")?;
     let mut stmt_knowledge =
-        c.prepare_cached("INSERT INTO knowledge(sujet, contenu, source) VALUES (?1, ?2, ?3)")?;
+        c.prepare_cached("INSERT INTO knowledge(document_id, sujet, contenu) VALUES (?1, ?2, ?3)")?;
     let mut stmt_fts =
         c.prepare_cached("INSERT INTO knowledge_fts(rowid, sujet, contenu) VALUES (?1, ?2, ?3)")?;
 
     let mut total = 0usize;
     let mut skipped = 0usize;
     let mut updated: Vec<(String, bool)> = Vec::new();
+    let mut doc_cache: HashMap<String, i64> = HashMap::new();
     for (idx, (_, sujet, text)) in items.iter().enumerate() {
         let source = &sources[idx];
         if skip_existing && skip[idx] {
             skipped += 1;
             continue;
         }
-        del.execute(params![source])?;
+        let document_id = match doc_cache.get(source) {
+            Some(id) => *id,
+            None => {
+                let id = document_id_for(c, source)?;
+                doc_cache.insert(source.clone(), id);
+                id
+            }
+        };
+        del.execute(params![document_id])?;
         del_state.execute(params![source])?;
         let mut count = 0usize;
         for ch in chunks(text, CHUNK_BYTES) {
             if ch.trim().is_empty() {
                 continue;
             }
-            stmt_knowledge.execute(params![sujet, ch, source])?;
+            stmt_knowledge.execute(params![document_id, sujet, ch])?;
             let id = c.last_insert_rowid();
             stmt_fts.execute(params![id, sujet, ch])?;
             count += 1;
@@ -2152,8 +2351,20 @@ mod orphan_tests {
         init(&c).unwrap();
         for (sujet, source) in [("a", "s1"), ("b", "s2")] {
             c.execute(
-                "INSERT INTO knowledge (sujet, contenu, source) VALUES (?1, ?2, ?3)",
-                params![sujet, "x", source],
+                "INSERT OR IGNORE INTO documents(source) VALUES (?1)",
+                params![source],
+            )
+            .unwrap();
+            let document_id: i64 = c
+                .query_row(
+                    "SELECT id FROM documents WHERE source = ?1",
+                    params![source],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            c.execute(
+                "INSERT INTO knowledge (document_id, sujet, contenu) VALUES (?1, ?2, 'x')",
+                params![document_id, sujet],
             )
             .unwrap();
             let id = c.last_insert_rowid();
@@ -2194,9 +2405,7 @@ mod orphan_tests {
 pub fn stats() -> Result<String> {
     let c = open()?;
     let entries: i64 = c.query_row("SELECT COUNT(*) FROM knowledge", [], |r| r.get(0))?;
-    let files: i64 = c.query_row("SELECT COUNT(DISTINCT source) FROM knowledge", [], |r| {
-        r.get(0)
-    })?;
+    let files: i64 = c.query_row("SELECT COUNT(*) FROM documents", [], |r| r.get(0))?;
     let vecs: i64 = c.query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0))?;
     let orphans: i64 = c.query_row(
         "SELECT COUNT(*) FROM embeddings WHERE knowledge_id NOT IN (SELECT id FROM knowledge)",
@@ -2330,8 +2539,20 @@ mod tests {
 
     fn add(c: &Connection, sujet: &str, contenu: &str, source: &str) {
         c.execute(
-            "INSERT INTO knowledge (sujet, contenu, source) VALUES (?1, ?2, ?3)",
-            params![sujet, contenu, source],
+            "INSERT OR IGNORE INTO documents(source) VALUES (?1)",
+            params![source],
+        )
+        .unwrap();
+        let document_id: i64 = c
+            .query_row(
+                "SELECT id FROM documents WHERE source = ?1",
+                params![source],
+                |r| r.get(0),
+            )
+            .unwrap();
+        c.execute(
+            "INSERT INTO knowledge (document_id, sujet, contenu) VALUES (?1, ?2, ?3)",
+            params![document_id, sujet, contenu],
         )
         .unwrap();
     }
@@ -2460,8 +2681,11 @@ mod tests {
             params![id, f32_to_blob(&[1.0])],
         )
         .unwrap();
-        c.execute("DELETE FROM knowledge WHERE source = 'source'", [])
-            .unwrap();
+        c.execute(
+            "DELETE FROM knowledge WHERE document_id = (SELECT id FROM documents WHERE source = 'source')",
+            [],
+        )
+        .unwrap();
         let vectors: i64 = c
             .query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0))
             .unwrap();
@@ -2802,7 +3026,7 @@ mod tests {
         // l'autre fichier reste intact.
         assert_eq!(n, 2);
         let srcs: Vec<String> = c
-            .prepare("SELECT DISTINCT source FROM knowledge ORDER BY source")
+            .prepare("SELECT source FROM documents ORDER BY source")
             .unwrap()
             .query_map([], |r| r.get(0))
             .unwrap()
@@ -2895,5 +3119,59 @@ mod tests {
             sink += toks.len();
         }
         eprintln!("tokens_shared varying: {:?} (sink={sink})", t.elapsed());
+    }
+
+    #[test]
+    fn migrates_v1_schema_to_documents() {
+        let c = Connection::open_in_memory().unwrap();
+        // Ancien schéma v1 : `source` dans `knowledge` + index dédié.
+        c.execute_batch(
+            "CREATE TABLE knowledge(
+                 id      INTEGER PRIMARY KEY,
+                 sujet   TEXT NOT NULL,
+                 contenu TEXT NOT NULL,
+                 source  TEXT NOT NULL
+             );
+             CREATE INDEX knowledge_source ON knowledge(source);
+             INSERT INTO knowledge(sujet, contenu, source)
+                 VALUES ('s1', 'contenu 1', '/a/f.txt'),
+                        ('s2', 'contenu 2', '/a/f.txt'),
+                        ('s3', 'contenu 3', '/b/g.txt');
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+
+        init(&c).unwrap();
+
+        // La colonne `source` a disparu, `document_id` la remplace.
+        let cols = column_names(&c, "knowledge").unwrap();
+        assert!(!cols.iter().any(|c| c == "source"));
+        assert!(cols.iter().any(|c| c == "document_id"));
+
+        // Deux documents distincts, trois chunks rattachés.
+        let docs: i64 = c
+            .query_row("SELECT COUNT(*) FROM documents", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(docs, 2);
+        let linked: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM knowledge WHERE document_id IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(linked, 3);
+
+        // La jointure restitue bien la source d'origine.
+        let src: String = c
+            .query_row(
+                "SELECT d.source FROM knowledge k
+                 JOIN documents d ON d.id = k.document_id
+                 WHERE k.sujet = 's3'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(src, "/b/g.txt");
     }
 }

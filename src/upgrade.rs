@@ -434,7 +434,12 @@ fn scan_kb(out: &mut Vec<Finding>) {
     let Ok(c) = crate::knowledge::open() else {
         return;
     };
-    let Ok(mut stmt) = c.prepare("SELECT source, COUNT(*) FROM knowledge GROUP BY source") else {
+    let Ok(mut stmt) = c.prepare(
+        "SELECT d.source, COUNT(k.id)
+         FROM documents d
+         LEFT JOIN knowledge k ON k.document_id = d.id
+         GROUP BY d.id, d.source",
+    ) else {
         return;
     };
     let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) else {
