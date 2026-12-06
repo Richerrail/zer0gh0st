@@ -76,6 +76,15 @@ const HELP_SHORT: &str =
 /// n'est plus stocke, mais la perte est signalee dans le fil (jamais en silence).
 pub const STREAM_CAP: usize = 1_200_000;
 
+/// Cache des libellés du popup Chats, limité à la **fenêtre visible**.
+#[derive(Default)]
+pub struct ChatLabelCache {
+    /// Identité de la liste + bornes de la fenêtre : invalide le cache dès
+    /// qu'on rouvre le popup ou qu'on fait défiler.
+    key: Option<(usize, usize, usize, usize)>,
+    labels: Vec<String>,
+}
+
 pub struct App {
     pub messages: Vec<ChatMessage>,
     pub input: String,
@@ -263,6 +272,8 @@ pub struct App {
     pub screen: Vec<String>,
     /// Si Some, affiche le pop-up d'anciennes conversations avec (liste des fichiers, index sélectionné).
     pub chats_popup: Option<(Vec<std::path::PathBuf>, usize)>,
+    /// Cache borné (~20 entrées) des libellés affichés dans le popup Chats.
+    pub chats_label_cache: std::cell::RefCell<ChatLabelCache>,
     /// Fenêtre de contexte du modèle actif (tokens).
     pub context_window: u64,
     /// L'utilisateur a forcé le contexte (/ctx) — la sonde ne l'écrase pas.
@@ -502,6 +513,7 @@ pub async fn run(
         sel_head: None,
         screen: Vec::new(),
         chats_popup: None,
+        chats_label_cache: std::cell::RefCell::new(ChatLabelCache::default()),
         context_window: ctx_win,
         ctx_manual: ctx_override.is_some(),
         tg: None,
@@ -1619,7 +1631,7 @@ fn handle_command(app: &mut App, text: &str, ui_tx: &UnboundedSender<UiEvent>) {
             let text = crate::commands::audit_tail(n).join("\n");
             app.messages.push(ChatMessage::notice(text));
         }
-        "/chats" => app.chats_popup = Some((scan_chats(), 0)),
+        "/chats" => open_chats(app),
         "/nudge" => nudge(app, ui_tx),
         "/0chan" => app.zc.toggle_on(),
         "/mic" => toggle_mic(app, ui_tx),
@@ -4566,6 +4578,12 @@ fn cmd_select(problem: &str, ui_tx: &UnboundedSender<UiEvent>) {
         let _ = ui.send(UiEvent::Info(msg));
     });
 }
+/// Ouvre le popup Chats en invalidant le cache de libellés.
+fn open_chats(app: &mut App) {
+    app.chats_label_cache.borrow_mut().key = None;
+    app.chats_popup = Some((scan_chats(), 0));
+}
+
 /// Liste les fichiers de conversation (active + archives), plus récents d'abord.
 fn scan_chats() -> Vec<std::path::PathBuf> {
     let dir = config::data_dir();
@@ -5487,7 +5505,7 @@ fn handle_input(ev: Event, app: &mut App, ui_tx: &UnboundedSender<UiEvent>) {
             KeyCode::F(5) => handle_command(app, "/help", ui_tx),
             KeyCode::F(8) => app.zc.toggle_on(),
             KeyCode::F(10) => toggle_mic(app, ui_tx),
-            KeyCode::F(6) => app.chats_popup = Some((scan_chats(), 0)),
+            KeyCode::F(6) => open_chats(app),
             KeyCode::F(7) => nudge(app, ui_tx),
             KeyCode::Up => history_up(app),
             KeyCode::Down => history_down(app),
@@ -6660,6 +6678,22 @@ fn fmt_time(secs: u64) -> String {
 }
 
 /// Pop-up de gestion des sessions (F6).
+/// Libellé affiché pour une session dans le popup Chats.
+fn chat_label(p: &std::path::Path) -> String {
+    let name = p.file_name().unwrap_or_default().to_string_lossy();
+    if name == "conversation.jsonl" {
+        "● Session active".to_string()
+    } else {
+        let ts = name
+            .trim_start_matches("conversation_")
+            .trim_end_matches(".jsonl");
+        match ts.parse::<u64>() {
+            Ok(t) => format!("🕒 {}", fmt_time(t)),
+            Err(_) => format!("📁 {ts}"),
+        }
+    }
+}
+
 /// Fenêtre visible du popup Chats : ne rend que les lignes affichables.
 fn chat_window(total: usize, selected: usize, height: usize) -> (usize, usize) {
     if total == 0 || height == 0 {
@@ -6691,23 +6725,18 @@ fn draw_chats_popup(f: &mut Frame, area: Rect, app: &App) {
         // une ligne par session à chaque frame, même hors écran.
         let inner_h = rect.height.saturating_sub(2) as usize;
         let (start, end) = chat_window(files.len(), *selected, inner_h);
-        for (i, p) in files.iter().enumerate().skip(start).take(end - start) {
-            let name = p
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string();
-            let label = if name == "conversation.jsonl" {
-                "● Session active".to_string()
-            } else {
-                let ts = name
-                    .trim_start_matches("conversation_")
-                    .trim_end_matches(".jsonl");
-                match ts.parse::<u64>() {
-                    Ok(t) => format!("🕒 {}", fmt_time(t)),
-                    Err(_) => format!("📁 {ts}"),
-                }
-            };
+        let key = (files.as_ptr() as usize, files.len(), start, end);
+        let mut cache = app.chats_label_cache.borrow_mut();
+        if cache.key != Some(key) {
+            cache.labels.clear();
+            cache.labels.reserve(end - start);
+            for p in files.iter().skip(start).take(end - start) {
+                cache.labels.push(chat_label(p));
+            }
+            cache.key = Some(key);
+        }
+        for (offset, label) in cache.labels.iter().enumerate() {
+            let i = start + offset;
             let style = if i == *selected {
                 Style::default()
                     .fg(theme::selection_fg())
@@ -8303,6 +8332,7 @@ mod tests {
             sel_head: None,
             screen: vec![],
             chats_popup: None,
+            chats_label_cache: std::cell::RefCell::new(ChatLabelCache::default()),
             context_window: 0,
             ctx_manual: false,
             tg: None,
@@ -9136,5 +9166,16 @@ mod tests {
         assert_eq!(e - s, 20);
 
         assert_eq!(super::chat_window(1000, 0, 20), (0, 20));
+    }
+
+    #[test]
+    fn chat_label_identifies_active_and_archives() {
+        use std::path::Path;
+        assert_eq!(
+            super::chat_label(Path::new("conversation.jsonl")),
+            "● Session active"
+        );
+        assert!(super::chat_label(Path::new("conversation_1700000000.jsonl")).starts_with('🕒'));
+        assert!(super::chat_label(Path::new("conversation_abc.jsonl")).starts_with('📁'));
     }
 }
