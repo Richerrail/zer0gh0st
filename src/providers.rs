@@ -163,7 +163,7 @@ pub fn builtins() -> Vec<Provider> {
 /// Built-in catalog + user-defined custom providers.
 pub fn all() -> Vec<Provider> {
     let mut v = builtins();
-    for (id, cp) in config::load_global().custom {
+    for (id, cp) in config::load_global_arc().custom.clone() {
         if v.iter().any(|p| p.id == id) {
             continue;
         }

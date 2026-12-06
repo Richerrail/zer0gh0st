@@ -148,18 +148,25 @@ fn rewrite(entries: &[MemoryEntry]) -> Result<()> {
     if let Some(dir) = p.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    // Écriture incrémentale : on ne construit plus tout le JSONL en mémoire.
+    // Écriture incrémentale et **atomique** : un fichier temporaire, sync, puis
+    // `rename`. Une coupure laisse l'ancienne mémoire intacte.
+    let tmp = p.with_extension("jsonl.tmp");
     {
-        let mut w = BufWriter::new(std::fs::File::create(&p)?);
+        let mut w = BufWriter::new(std::fs::File::create(&tmp)?);
         for e in entries {
             serde_json::to_writer(&mut w, e)?;
             w.write_all(b"\n")?;
         }
         w.flush()?;
+        w.get_ref().sync_all()?;
+    }
+    // La memoire contient des faits durables : lisible par le proprietaire.
+    crate::platform::restrict_permissions(&tmp, false)?;
+    if let Err(e) = std::fs::rename(&tmp, &p) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
     }
     invalidate_cache();
-    // La memoire contient des faits durables : lisible par le proprietaire.
-    crate::platform::restrict_permissions(&p, false)?;
     Ok(())
 }
 
@@ -281,8 +288,8 @@ fn append(e: &MemoryEntry) -> Result<()> {
 
 /// Configured embedder id, e.g. `local/bge-m3` — or `None` if unset.
 pub fn embedder_id() -> Option<String> {
-    let g = config::load_global();
-    let e = g.embeddings?;
+    let g = config::load_global_arc();
+    let e = g.embeddings.clone()?;
     let provider = e.provider?;
     let model = e.model?;
     Some(format!("{provider}/{model}"))
@@ -290,9 +297,10 @@ pub fn embedder_id() -> Option<String> {
 
 /// Résout l'endpoint d'embedding : (modèle, base_url, clé).
 async fn embedding_target_common(ensure_local: bool) -> Result<(String, String, Option<String>)> {
-    let g = config::load_global();
+    let g = config::load_global_arc();
     let e = g
         .embeddings
+        .clone()
         .ok_or_else(|| anyhow!("aucun embedder configuré"))?;
     let provider_id = e
         .provider

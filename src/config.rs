@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -366,7 +367,19 @@ pub(crate) fn migrate_checkout_data(root: &Path, target: &Path) {
 /// `load_global` est appelé dans des chemins chauds (résolution de clé, routage,
 /// vote, mémoire, TUI) : relire et re-parser le TOML à chaque appel était de
 /// l'I/O disque synchrone dans la boucle async.
-type ConfigCache = std::sync::Mutex<Option<(PathBuf, Option<std::time::SystemTime>, GlobalConfig)>>;
+type ConfigCache = std::sync::Mutex<
+    Option<(
+        PathBuf,
+        Option<std::time::SystemTime>,
+        Arc<GlobalConfig>,
+        std::time::Instant,
+    )>,
+>;
+
+/// Durée pendant laquelle on ne re-`stat` pas le fichier de config.
+/// Une modification externe est vue au plus tard après ce délai ; `save_global`
+/// met le cache à jour immédiatement.
+const CONFIG_STAT_TTL: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn cache() -> &'static ConfigCache {
     static C: std::sync::OnceLock<ConfigCache> = std::sync::OnceLock::new();
@@ -381,13 +394,25 @@ fn apply_setup_migration(cfg: &mut GlobalConfig) {
     }
 }
 
-pub fn load_global() -> GlobalConfig {
+/// Config globale partagée (`Arc`) : évite un clone complet à chaque lecture
+/// chaude (46 µs mesurés pour un clone).
+pub fn load_global_arc() -> Arc<GlobalConfig> {
     let path = global_path();
-    let stamp = fs::metadata(&path).and_then(|m| m.modified()).ok();
+    // Cache chaud : éviter un `stat` (~40 µs sous Windows) à chaque lecture.
     if let Ok(guard) = cache().lock() {
-        if let Some((p, s, cfg)) = guard.as_ref() {
-            if p == &path && s == &stamp {
+        if let Some((p, _s, cfg, checked)) = guard.as_ref() {
+            if p == &path && checked.elapsed() < CONFIG_STAT_TTL {
                 return cfg.clone();
+            }
+        }
+    }
+    let stamp = fs::metadata(&path).and_then(|m| m.modified()).ok();
+    if let Ok(mut guard) = cache().lock() {
+        if let Some((p, s, cfg, _)) = guard.as_ref() {
+            if p == &path && s == &stamp {
+                let arc = cfg.clone();
+                *guard = Some((p.clone(), s.clone(), arc.clone(), std::time::Instant::now()));
+                return arc;
             }
         }
     }
@@ -410,10 +435,15 @@ pub fn load_global() -> GlobalConfig {
             );
         });
     }
+    let cfg = Arc::new(cfg);
     if let Ok(mut guard) = cache().lock() {
-        *guard = Some((path, stamp, cfg.clone()));
+        *guard = Some((path, stamp, cfg.clone(), std::time::Instant::now()));
     }
     cfg
+}
+
+pub fn load_global() -> GlobalConfig {
+    (*load_global_arc()).clone()
 }
 
 pub fn save_global(c: &GlobalConfig) -> Result<()> {
@@ -431,7 +461,7 @@ pub fn save_global(c: &GlobalConfig) -> Result<()> {
     // seconde que l'entrée en cache (granularité du système de fichiers).
     let stamp = fs::metadata(&path).and_then(|m| m.modified()).ok();
     if let Ok(mut guard) = cache().lock() {
-        *guard = Some((path, stamp, c.clone()));
+        *guard = Some((path, stamp, Arc::new(c.clone()), std::time::Instant::now()));
     }
     Ok(())
 }
@@ -504,7 +534,7 @@ pub fn endpoint_for(p: &Provider) -> (String, Option<String>) {
 }
 
 pub fn resolve() -> Settings {
-    let g = load_global();
+    let g = load_global_arc();
     let p = load_project();
 
     let provider_id = p
@@ -557,12 +587,12 @@ pub fn resolve() -> Settings {
 
 /// Effective failover chain: project routes first, then global routes.
 pub fn effective_routes() -> Vec<String> {
-    let g = load_global();
+    let g = load_global_arc();
     let p = load_project();
     let mut out = p.routes.clone();
-    for r in g.routes {
-        if !out.contains(&r) {
-            out.push(r);
+    for r in g.routes.iter() {
+        if !out.contains(r) {
+            out.push(r.clone());
         }
     }
     out
@@ -570,9 +600,9 @@ pub fn effective_routes() -> Vec<String> {
 
 /// Effective roles: global roles overridden by project roles.
 pub fn effective_roles() -> BTreeMap<String, String> {
-    let g = load_global();
+    let g = load_global_arc();
     let p = load_project();
-    let mut out = g.roles;
+    let mut out = g.roles.clone();
     for (k, v) in p.roles {
         out.insert(k, v);
     }
@@ -616,7 +646,7 @@ fn default_true() -> bool {
 /// `true` si le routage par rôle est actif. Les configs sans le champ
 /// `roles_enabled` restent actives (compatibilité).
 pub fn roles_enabled() -> bool {
-    load_global().roles_enabled
+    load_global_arc().roles_enabled
 }
 
 /// Active/désactive le routage par rôle (persisté dans la config globale).
@@ -629,7 +659,7 @@ pub fn set_roles_enabled(on: bool) -> Result<()> {
 /// La passerelle doit-elle servir les providers intégrés ?
 /// `gateway = true/false` force ; absent = auto (la passerelle répond).
 pub fn gateway_enabled() -> bool {
-    load_global()
+    load_global_arc()
         .gateway
         .unwrap_or_else(crate::gwclient::available)
 }
@@ -685,18 +715,22 @@ pub fn system_prompt_override() -> Option<String> {
     if let Some(f) = p.prompt_file {
         return fs::read_to_string(f).ok();
     }
-    load_global().system_prompt.filter(|s| !s.trim().is_empty())
+    load_global_arc()
+        .system_prompt
+        .clone()
+        .filter(|s| !s.trim().is_empty())
 }
 
 /// Streaming activé ? (défaut : oui)
 pub fn stream_enabled() -> bool {
-    load_global().stream.unwrap_or(true)
+    load_global_arc().stream.unwrap_or(true)
 }
 
 /// Prompt du mode local : override global, sinon [`crate::local::LOCAL_SYSTEM`].
 pub fn local_system_prompt() -> String {
-    load_global()
+    load_global_arc()
         .system_prompt_local
+        .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(crate::local::system_local)
 }
@@ -799,10 +833,33 @@ fn write_toml<T: Serialize>(p: &Path, v: &T) -> Result<()> {
             fs::create_dir_all(parent)?;
         }
     }
-    fs::write(p, toml::to_string_pretty(v)?)?;
+    // Écriture atomique : un fichier temporaire, sync, puis `rename`.
+    let tmp = p.with_extension("toml.tmp");
+    let data = toml::to_string_pretty(v)?;
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(data.as_bytes())?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&tmp, data)?;
+    }
     // La config peut contenir des cles API : elle doit rester privee.
     // L'erreur remonte : une permission manquante ne doit pas passer inapercue.
-    crate::platform::restrict_permissions(p, false)?;
+    crate::platform::restrict_permissions(&tmp, false)?;
+    if let Err(e) = fs::rename(&tmp, p) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 

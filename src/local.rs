@@ -1130,7 +1130,7 @@ pub fn spawn_embed_restart_for_chat() {
     if manual_embed_restart() {
         return;
     }
-    let enabled = crate::config::load_global()
+    let enabled = crate::config::load_global_arc()
         .embeddings
         .as_ref()
         .map(|e| e.warm_start)
@@ -1172,8 +1172,8 @@ pub async fn embed_idle_watchdog() {
                 }
             }
         }
-        let cfg = crate::config::load_global();
-        let Some(e) = cfg.embeddings else {
+        let cfg = crate::config::load_global_arc();
+        let Some(e) = cfg.embeddings.clone() else {
             continue;
         };
         if !e.warm_start {
@@ -1363,8 +1363,8 @@ fn embed_owned_by_zer0() -> bool {
 /// `llama-server` + GGUF présents, RAM disponible suffisante (machine 4 Go
 /// incluse : sous le seuil, on ne démarre pas).
 pub async fn warm_start_embed_if_allowed() -> Option<String> {
-    let cfg = crate::config::load_global();
-    let e = cfg.embeddings?;
+    let cfg = crate::config::load_global_arc();
+    let e = cfg.embeddings.clone()?;
     if !e.warm_start || e.provider.as_deref() != Some("local-embed") {
         return None;
     }
