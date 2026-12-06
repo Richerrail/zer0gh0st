@@ -163,7 +163,9 @@ fn allowed_provenance(cap: CapabilityId, arg: &str) -> &'static [Provenance] {
             Tool(CapabilityId::FsWrite),
             Capability(CapabilityId::FsRead),
         ],
-        (CapabilityId::FsDelete, _) => &[User, Tool(CapabilityId::FsDelete)],
+        // fs.delete : le modèle peut PROPOSER une suppression (chemin non sensible,
+        // dans le workdir) ; la décision finale reste Ask (confirmation humaine).
+        (CapabilityId::FsDelete, _) => &[User, Model, Tool(CapabilityId::FsDelete)],
         (CapabilityId::CallTool, _) => &[User, Tool(CapabilityId::CallTool)],
         _ => &[
             User,
@@ -261,20 +263,38 @@ impl ApprovalGate {
         // 2) Règles par capacité (allowlist / denylist / défaut Ask).
         match cap {
             CapabilityId::FsRead | CapabilityId::FsWrite | CapabilityId::FsDelete => {
-                let path = args
-                    .iter()
-                    .find(|(n, _)| n == "path")
-                    .map(|(_, v)| v.clone())
-                    .unwrap_or_default();
+                // Le contrôle de chemin ne s'applique qu'à l'argument "path".
+                // Les autres args (ex. "content" de fs.write) ont déjà été validés
+                // par la provenance ci-dessus → Allow (pas d'Ask parasite).
+                let path = match args.iter().find(|(n, _)| n == "path") {
+                    Some((_, v)) => v.clone(),
+                    None => {
+                        return Verdict {
+                            decision: Decision::Allow,
+                            rationale: "argument non-chemin (provenance OK)".into(),
+                        }
+                    }
+                };
                 if !path_is_safe(&path) {
                     Verdict {
                         decision: Decision::Deny,
                         rationale: format!("chemin refusé (sensible/remontée): {path}"),
                     }
                 } else if path_in_workdir(&path, &self.workdir) {
-                    Verdict {
-                        decision: Decision::Allow,
-                        rationale: format!("⊂ workdir: {path}"),
+                    // Suppression : jamais Allow automatique, même dans le workdir.
+                    // Confirmation humaine obligatoire (règle d'approbation).
+                    if cap == CapabilityId::FsDelete {
+                        Verdict {
+                            decision: Decision::Ask,
+                            rationale: format!(
+                                "suppression dans le workdir, confirmation requise: {path}"
+                            ),
+                        }
+                    } else {
+                        Verdict {
+                            decision: Decision::Allow,
+                            rationale: format!("⊂ workdir: {path}"),
+                        }
                     }
                 } else {
                     // Hors workdir : destructive → Ask ; lecture → Ask aussi (prudence).

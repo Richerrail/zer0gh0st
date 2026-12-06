@@ -1062,8 +1062,8 @@ fn start_turn(app: &mut App, text: String, ui_tx: &UnboundedSender<UiEvent>) {
             tools,
             options,
             ui,
-            crate::agent::turn::MAX_ITERATIONS,
-            crate::agent::turn::MAX_TOOL_CALLS,
+            crate::agent::turn::max_iterations(),
+            crate::agent::turn::max_tool_calls(),
         )
         .await;
     });
@@ -2115,7 +2115,7 @@ fn handle_picker_key(
                     if let Ok(n) = item.id.parse::<usize>() {
                         crate::agent::turn::set_max_tool_calls(n);
                         app.messages.push(ChatMessage::notice(format!(
-                            "⚙ maxit = {n} appels d'outils/tour"
+                            "⚙ maxit = {n} itérations / {n} appels d'outils par tour (session)"
                         )));
                     }
                 }
@@ -2880,7 +2880,7 @@ fn cmd_maxit(app: &mut App, args: &[&str]) {
         let n = n.clamp(1, 128);
         crate::agent::turn::set_max_tool_calls(n);
         app.messages.push(ChatMessage::notice(format!(
-            "⚙ maxit = {n} appels d'outils/tour"
+            "⚙ maxit = {n} itérations / {n} appels d'outils par tour (session)"
         )));
         return;
     }
@@ -2889,7 +2889,7 @@ fn cmd_maxit(app: &mut App, args: &[&str]) {
     let items: Vec<picker::Item> = presets
         .iter()
         .map(|n| {
-            let cur = crate::agent::turn::max_tool_calls();
+            let cur = crate::agent::turn::max_iterations();
             let note = if *n == cur { "courant" } else { "" };
             picker::Item {
                 label: n.to_string(),
@@ -4644,7 +4644,7 @@ fn handle_input(ev: Event, app: &mut App, ui_tx: &UnboundedSender<UiEvent>) {
         input_insert_str(app, s);
         return;
     }
-    // Clics souris sur les boutons 0chan / micro.
+    // Clics souris sur les boutons de vote.
     if let Event::Mouse(me) = ev {
         use crossterm::event::{MouseButton, MouseEventKind};
         let inside = |r: Option<Rect>| {
@@ -4671,24 +4671,27 @@ fn handle_input(ev: Event, app: &mut App, ui_tx: &UnboundedSender<UiEvent>) {
         }
         match me.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                // Les boutons (pouces, 0chan, micro) passent avant la sélection
-                // de texte : un clic dessus ne doit pas « dessiner » une zone.
+                // Les boutons de vote passent avant la sélection de texte :
+                // un clic dessus ne doit pas « dessiner » une zone.
                 if inside(app.btn_vote_up) {
                     vote_click(ui_tx, crate::vote::Action::Up);
                 } else if inside(app.btn_vote_down) {
                     vote_click(ui_tx, crate::vote::Action::Down);
-                } else if inside(app.btn_0chan) {
-                    app.zc.toggle_on();
-                } else if inside(app.btn_mic) {
-                    toggle_mic(app, ui_tx);
-                } else {
+                } else if inside(Some(app.chat_rect)) {
+                    // Sélection de texte : uniquement dans la zone chat.
+                    // Un clic dans le side-panel ne doit pas démarrer de sélection.
                     app.sel_anchor = Some((me.column, me.row));
                     app.sel_head = Some((me.column, me.row));
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 if app.sel_anchor.is_some() {
-                    app.sel_head = Some((me.column, me.row));
+                    // Clampe la tête de sélection au chat : glisser vers le
+                    // side-panel ne doit pas inclure son texte.
+                    let r = app.chat_rect;
+                    let x = me.column.clamp(r.x, r.x + r.width.saturating_sub(1));
+                    let y = me.row.clamp(r.y, r.y + r.height.saturating_sub(1));
+                    app.sel_head = Some((x, y));
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
@@ -5527,7 +5530,35 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
             let assistant_text = std::mem::take(&mut app.session_assistant_buf);
             persist_message(app, "assistant", &assistant_text);
             let base = app.conversation.len();
-            app.messages.truncate(app.display_mark);
+            // Les cartes d'outils sont indexées par position dans `app.messages`.
+            // Le `truncate` ci-dessous supprime tout ce qui a été poussé pendant
+            // le tour (cartes, notices, `Info`) : sans remap, les clés pointent
+            // sur d'autres messages et les cartes disparaissent ou s'affichent
+            // au mauvais endroit. On les décale vers la nouvelle base.
+            let new_base = app.display_mark;
+            // Cartes du tour en cours : on les conserve et on les réinsère
+            // après le `truncate`, sinon le transcript du tour disparaît et
+            // seule la réponse finale reste visible.
+            let mut kept_cards: Vec<(usize, cards::ToolCard)> = app
+                .card_by_msg
+                .drain()
+                .filter(|(k, _)| *k >= new_base)
+                .collect();
+            kept_cards.sort_by_key(|(k, _)| *k);
+            let mut remapped: std::collections::HashMap<usize, cards::ToolCard> = app
+                .card_by_msg
+                .drain()
+                .filter(|(k, _)| *k < new_base)
+                .collect();
+            app.messages.truncate(new_base);
+            // Réinsertion des cartes du tour, dans l'ordre d'origine.
+            for (_, card) in kept_cards {
+                let idx = app.messages.len();
+                app.messages
+                    .push(ChatMessage::notice(cards::card_notice_text(&card)));
+                remapped.insert(idx, card);
+            }
+            app.card_by_msg = remapped;
             for m in full.iter().skip(base) {
                 app.messages.push(m.clone());
                 let _ = crate::convo::append(m);
@@ -5563,6 +5594,9 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
             app.streaming = false;
             app.streaming_text.clear();
             app.reasoning_text.clear();
+            // Le tour est fini : on recolle en bas pour que la réponse finale
+            // (souvent poussée hors écran par les cartes d'outils) soit visible.
+            app.auto_scroll = true;
             if app.zc.on {
                 app.zc.state = crate::zerochan::State::Idle;
             }
@@ -6312,14 +6346,16 @@ fn finalize_buffer(f: &mut Frame, app: &mut App) {
     }
     app.screen = rows;
     // surligne la sélection (linéaire, pas rectangulaire : voir selection_text)
+    // Bornée au chat : le side-panel n'est jamais surligné ni copié.
     if let (Some(a), Some(h)) = (app.sel_anchor, app.sel_head) {
         if a != h {
+            let r = app.chat_rect;
             let ((x0, y0), (x1, y1)) = sel_normalized(a, h);
             let sel = theme::selection_bg();
             for y in y0..=y1 {
                 let (rx0, rx1) = sel_row_bounds(y, (x0, y0), (x1, y1), buf.area.width);
                 for x in rx0..=rx1 {
-                    if x < buf.area.width && y < buf.area.height {
+                    if x < buf.area.width && y < buf.area.height && r.contains((x, y).into()) {
                         let st = buf[(x, y)].style();
                         buf[(x, y)].set_style(st.bg(sel));
                     }
@@ -6489,21 +6525,10 @@ fn draw_agent(f: &mut Frame, area: Rect, app: &mut App) {
         draw_chat(f, chunks[2], app);
     }
 
-    // Barre de saisie + boutons 0chan / micro à droite (visibles dès 60 colonnes).
-    if chunks[3].width >= 60 {
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(30), Constraint::Length(13)])
-            .split(chunks[3]);
-        draw_input(f, cols[0], app);
-        let (r1, r2) = crate::zerochan::draw_buttons(f, cols[1], &app.zc);
-        app.btn_0chan = r1;
-        app.btn_mic = r2;
-    } else {
-        draw_input(f, chunks[3], app);
-        app.btn_0chan = None;
-        app.btn_mic = None;
-    }
+    // 0chan et micro vivent dans le side-panel : plus de boutons ici.
+    draw_input(f, chunks[3], app);
+    app.btn_0chan = None;
+    app.btn_mic = None;
     draw_footer(f, chunks[4], app);
 }
 
@@ -6826,7 +6851,18 @@ pub(crate) fn summarize_tool_call(name: &str, args: &str) -> String {
             };
             format!("{cmd} {path}{extra}").trim_end().to_string()
         }
-        "code_exec" => one(&get("command")),
+        "code_exec" => {
+            // Une commande multi-lignes (heredoc, script) : la première ligne
+            // seule ne dit rien. On résume la forme réelle de la commande.
+            let cmd = get("command");
+            let n = cmd.lines().filter(|l| !l.trim().is_empty()).count();
+            let first = one(&cmd);
+            if n > 1 {
+                format!("{first}  (+{} ligne(s))", n - 1)
+            } else {
+                first
+            }
+        }
         "web_search" | "knowledge_search" => one(&get("query")),
         _ => {
             if let Some(o) = v.as_object() {
@@ -7444,7 +7480,23 @@ fn selection_text(screen: &[String], a: (u16, u16), h: (u16, u16)) -> String {
 
 fn copy_selection(app: &mut App) {
     if let (Some(a), Some(h)) = (app.sel_anchor, app.sel_head) {
-        let text = selection_text(&app.screen, a, h);
+        // Découpe chaque ligne à la largeur du chat : le side-panel (à droite)
+        // ne doit jamais être copié, même si la sélection le traverse.
+        let r = app.chat_rect;
+        let x_end = r.x.saturating_add(r.width);
+        let clipped: Vec<String> = app
+            .screen
+            .iter()
+            .map(|row| {
+                let chars: Vec<char> = row.chars().collect();
+                let from = (r.x as usize).min(chars.len());
+                let to = (x_end as usize).min(chars.len());
+                chars[from..to].iter().collect()
+            })
+            .collect();
+        let a = (a.0.saturating_sub(r.x), a.1);
+        let h = (h.0.saturating_sub(r.x), h.1);
+        let text = selection_text(&clipped, a, h);
         if !text.is_empty() {
             crate::clipboard::copy(&text);
             app.messages.push(ChatMessage::notice(format!(
@@ -7663,8 +7715,6 @@ fn draw_footer_legacy(f: &mut Frame, area: Rect, app: &mut App) {
         Span::styled(" Code-exec  ", exec),
         Span::styled(" F5 ", key),
         Span::styled(" Aide  ", txt),
-        Span::styled(" F8 ", key),
-        Span::styled(" 0chan  ", txt),
         Span::styled(" F10 ", key),
         Span::styled(" Mic  ", txt),
         Span::styled(" Ctrl+O ", key),
@@ -8477,9 +8527,11 @@ mod tests {
     #[test]
     fn tool_call_summary_keeps_only_the_first_line() {
         let args = serde_json::json!({ "command": "python3 - <<'EOF'\nprint(1)\nEOF" }).to_string();
+        // Une commande multi-lignes garde sa première ligne ET le compte des
+        // lignes restantes : la première ligne seule ne dit rien d'un heredoc.
         assert_eq!(
             super::summarize_tool_call("code_exec", &args),
-            "python3 - <<'EOF'"
+            "python3 - <<'EOF'  (+2 ligne(s))"
         );
     }
 

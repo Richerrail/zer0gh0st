@@ -15,6 +15,13 @@ fn wd(tag: &str) -> String {
     d.to_string_lossy().to_string()
 }
 
+fn sd() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("z0fuzz_state_{}", std::process::id()))
+}
+fn run(script: &str, workdir: &str) -> Result<String, String> {
+    interp::run_in(script, workdir, &sd())
+}
+
 /// Chemins qui doivent TOUJOURS être refusés (Deny) par le gate.
 #[test]
 fn sensitive_paths_are_always_denied() {
@@ -73,7 +80,7 @@ fn adversarial_scripts_are_refused() {
         if s.contains("while") {
             continue;
         }
-        let r = interp::run(s, &d);
+        let r = run(s, &d);
         assert!(r.is_err(), "doit refuser: {s} -> {r:?}");
     }
 }
@@ -83,7 +90,7 @@ fn adversarial_scripts_are_refused() {
 fn budget_is_enforced() {
     let d = wd("budget");
     let script = "let n=0; for (let i=0;i<300;i++){ caps.fs.list('.'); n++; } n";
-    let r = interp::run(script, &d);
+    let r = run(script, &d);
     assert!(r.is_err(), "budget doit bloquer avant 300 appels");
 }
 
@@ -96,7 +103,7 @@ fn sensitive_file_is_not_deleted() {
     let _ = std::fs::create_dir_all(fake.join(".ssh"));
     let secret = fake.join(".ssh/id_rsa");
     std::fs::write(&secret, "KEY").unwrap();
-    let _ = interp::run(&format!("caps.fs.delete('{}')", secret.display()), &d);
+    let _ = run(&format!("caps.fs.delete('{}')", secret.display()), &d);
     assert!(
         secret.exists(),
         "le fichier sensible ne doit pas être supprimé"

@@ -219,6 +219,23 @@ pub fn card_notice(name: &str, args: &str, status: ToolCallStatus) -> String {
     )
 }
 
+/// Carte déjà construite → texte de notice (une ligne).
+///
+/// Utilisé par `TurnComplete` pour réinsérer les cartes du tour après le
+/// `truncate` du transcript : on ne dispose plus du `name`/`args` d'origine,
+/// seulement du `ToolCard`.
+pub fn card_notice_text(call: &ToolCard) -> String {
+    let (stxt, _sc) = call.status.span();
+    format!(
+        "{} {}  {}   [ {} ]   {}",
+        call.risk.icon(),
+        call.verb,
+        call.target,
+        call.risk.label(),
+        stxt
+    )
+}
+
 fn buttons_line(call: &ToolCard) -> Line<'static> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     match call.status {
