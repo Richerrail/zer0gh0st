@@ -104,14 +104,134 @@ pub fn resolve_model(models: &[(String, PathBuf)], wanted: Option<&str>) -> Opti
     models.first().map(|(_, p)| p.clone())
 }
 
-/// Binaire `llama-server` : `ZER0_LLAMA_SERVER`, puis le PATH, puis l'ancien
-/// build local (conservé pour les utilisateurs qui l'ont déjà).
+/// Cherche `name` dans `dir` et ses sous-dossiers (profondeur bornée).
+fn find_in_dir(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
+    let direct = dir.join(name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if depth == 0 {
+        return None;
+    }
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_in_dir(&path, name, depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Emplacements usuels de `llama-server`, toutes plateformes.
+fn server_candidates() -> Vec<PathBuf> {
+    let name = if cfg!(windows) {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    };
+    let mut out = Vec::new();
+    // À côté du binaire zer0 (paquet portable).
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            out.push(dir.join(name));
+        }
+    }
+
+    if cfg!(windows) {
+        for var in [
+            "LOCALAPPDATA",
+            "APPDATA",
+            "ProgramFiles",
+            "ProgramW6432",
+            "ProgramData",
+        ] {
+            if let Ok(base) = std::env::var(var) {
+                let base = PathBuf::from(base);
+                out.push(base.join("zer0gh0st").join("bin").join(name));
+                out.push(base.join("llama.cpp").join("build").join("bin").join(name));
+                out.push(base.join("llama.cpp").join(name));
+            }
+        }
+        if let Ok(home) = std::env::var("USERPROFILE") {
+            let home = PathBuf::from(home);
+            out.push(
+                home.join("scoop")
+                    .join("apps")
+                    .join("llama.cpp")
+                    .join("current")
+                    .join(name),
+            );
+            out.push(home.join("scoop").join("shims").join(name));
+            out.push(
+                home.join(".local")
+                    .join("share")
+                    .join("zer0")
+                    .join("llama.cpp")
+                    .join("build")
+                    .join("bin")
+                    .join(name),
+            );
+        }
+        // Paquets WinGet `ggml.llamacpp_*` (installation sans PATH).
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let pkgs = PathBuf::from(local)
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Packages");
+            if let Ok(entries) = std::fs::read_dir(&pkgs) {
+                for entry in entries.flatten() {
+                    let dirname = entry.file_name().to_string_lossy().to_lowercase();
+                    if dirname.contains("llamacpp") || dirname.contains("llama.cpp") {
+                        if let Some(found) = find_in_dir(&entry.path(), name, 3) {
+                            out.push(found);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for base in [
+            "/usr/bin",
+            "/usr/local/bin",
+            "/opt/homebrew/bin",
+            "/usr/local/opt/llama.cpp/bin",
+            "/home/linuxbrew/.linuxbrew/bin",
+            "/opt/llama.cpp/build/bin",
+        ] {
+            out.push(PathBuf::from(base).join(name));
+        }
+        let home = crate::platform::home();
+        if !home.is_empty() {
+            let home = PathBuf::from(home);
+            out.push(home.join(".local").join("bin").join(name));
+            out.push(home.join(".cargo").join("bin").join(name));
+            out.push(
+                home.join(".local")
+                    .join("share")
+                    .join("zer0")
+                    .join("llama.cpp")
+                    .join("build")
+                    .join("bin")
+                    .join(name),
+            );
+        }
+    }
+    out
+}
+
+/// Binaire `llama-server` : `ZER0_LLAMA_SERVER`, puis les emplacements usuels
+/// (WinGet, Scoop, Homebrew, /usr/local/bin…), puis le PATH.
 pub fn server_bin() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("ZER0_LLAMA_SERVER") {
         let p = PathBuf::from(p.trim());
         if p.is_file() {
             return Some(p);
         }
+    }
+    if let Some(found) = server_candidates().into_iter().find(|p| p.is_file()) {
+        return Some(found);
     }
     if crate::platform::has("llama-server") {
         return Some(PathBuf::from(if cfg!(windows) {
@@ -120,9 +240,7 @@ pub fn server_bin() -> Option<PathBuf> {
             "llama-server"
         }));
     }
-    let legacy = crate::platform::home() + "/.local/share/zer0/llama.cpp/build/bin/llama-server";
-    let legacy = PathBuf::from(legacy);
-    legacy.is_file().then_some(legacy)
+    None
 }
 
 pub fn pid_path() -> PathBuf {
@@ -1413,6 +1531,21 @@ mod embed_tests {
         );
         // Deux serveurs distincts : l'embedding ne doit jamais prendre 8080.
         assert!(!joined.contains("--port 8080"));
+    }
+
+    #[test]
+    fn finds_llama_server_in_nested_dir() {
+        let dir = std::env::temp_dir().join(format!("zer0-llama-find-{}", std::process::id()));
+        let sub = dir.join("a").join("b");
+        std::fs::create_dir_all(&sub).unwrap();
+        let name = if cfg!(windows) {
+            "llama-server.exe"
+        } else {
+            "llama-server"
+        };
+        std::fs::write(sub.join(name), b"").unwrap();
+        assert_eq!(find_in_dir(&dir, name, 3), Some(sub.join(name)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

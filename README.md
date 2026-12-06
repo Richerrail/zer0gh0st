@@ -427,6 +427,10 @@ zer0 kb embed status         # serveur, modèle, empreinte
   `zer0` ne grossit pas de 600 Mo.
 - Changer d'embedder **invalide les vecteurs existants** (ils sont rangés par
   identifiant) : réindexer avec `zer0 kb ingest <dir> --embed`.
+- **Découverte automatique** de `llama-server` : `ZER0_LLAMA_SERVER`, puis à
+  côté du binaire zer0, **WinGet** (`ggml.llamacpp_*`), **Scoop**, Chocolatey,
+  `Program Files`, **Homebrew** (`/opt/homebrew/bin`), `/usr/local/bin`,
+  `~/.local/bin`, `~/.cargo/bin`, puis le `PATH`. Aucun `PATH` à éditer.
 - **Démarrage à la demande** : `warm_start` (**activé par défaut**) lance l'embedder
   local en arrière-plan au démarrage de la TUI/mode `--once` ; `false` le coupe.
   Il est ignoré si `llama-server` ou le GGUF manquent, ou si la RAM disponible
