@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use sysinfo::{Components, System};
+use sysinfo::{Components, ProcessRefreshKind, ProcessesToUpdate, System};
 
 /// Un processus tel qu'affiché (top 8).
 #[derive(Debug, Clone, PartialEq)]
@@ -49,7 +49,16 @@ impl Monitor {
     }
 
     pub fn refresh(&mut self) {
-        self.sys.refresh_all();
+        // Ne rafraîchit que ce que `t0p` affiche : CPU, mémoire et processus
+        // (avec CPU/mémoire seulement). `refresh_all()` relisait aussi disques,
+        // réseaux et métadonnées de tous les processus à chaque tick.
+        self.sys.refresh_cpu_usage();
+        self.sys.refresh_memory();
+        self.sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_cpu().with_memory(),
+        );
         self.comps.refresh(true);
     }
 
@@ -61,25 +70,35 @@ impl Monitor {
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        let mut procs: Vec<Proc> = self
+        // Filtre et trie sur CPU/mémoire avant d'allouer les noms : sur une
+        // machine à centaines de processus, `name.to_string()` pour tout le
+        // monde était inutile.
+        let mut ranked: Vec<(sysinfo::Pid, f32, u64)> = self
             .sys
             .processes()
-            .values()
-            .map(|p| Proc {
-                pid: p.pid().as_u32(),
-                name: p.name().to_string_lossy().to_string(),
-                cpu: p.cpu_usage(),
-                mem: p.memory(),
-            })
-            .filter(|p| p.cpu > 0.05 || p.mem > 32 * 1024 * 1024)
+            .iter()
+            .map(|(pid, p)| (*pid, p.cpu_usage(), p.memory()))
+            .filter(|(_, cpu, mem)| *cpu > 0.05 || *mem > 32 * 1024 * 1024)
             .collect();
-        procs.sort_by(|a, b| {
-            b.cpu
-                .partial_cmp(&a.cpu)
+        ranked.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| b.mem.cmp(&a.mem))
+                .then_with(|| b.2.cmp(&a.2))
         });
-        procs.truncate(8);
+        ranked.truncate(8);
+        let procs: Vec<Proc> = ranked
+            .into_iter()
+            .map(|(pid, cpu, mem)| Proc {
+                pid: pid.as_u32(),
+                name: self
+                    .sys
+                    .process(pid)
+                    .map(|p| p.name().to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                cpu,
+                mem,
+            })
+            .collect();
 
         let load = System::load_average();
         Snapshot {

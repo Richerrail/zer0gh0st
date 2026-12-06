@@ -787,7 +787,10 @@ fn is2xx(s: u16) -> bool {
 fn short(s: &str) -> String {
     let t = s.trim();
     if t.len() > 180 {
-        format!("{}…", &t[..180])
+        // `t.len()` compte des octets ; couper a 180 aveuglement panique si
+        // l'index tombe au milieu d'un caractere multi-octets (e, EUR, CJK...).
+        let cut = crate::util::floor_char_boundary(t, 180);
+        format!("{}…", &t[..cut])
     } else {
         t.to_string()
     }
@@ -1812,5 +1815,26 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         assert!(rt.block_on(search("   ", 5)).is_err());
         assert!(rt.block_on(select_models(" ", 5)).is_err());
+    }
+
+    #[test]
+    fn short_never_panics_on_multibyte_boundary() {
+        // 179 octets ASCII + 'é' (2 octets) = 181 octets. L'index 180 tombe
+        // au milieu de 'é' : `&t[..180]` paniquait avant le correctif.
+        let s = format!("{}é", "a".repeat(179));
+        assert_eq!(s.len(), 181);
+        let out = short(&s);
+        assert!(out.ends_with('…'), "{out}");
+        // La coupe doit rester sur une frontière valide : 179 octets.
+        assert_eq!(out.chars().count(), 180); // 179 'a' + '…'
+
+        // Cas CJK : 3 octets par caractère, total non multiple de 3.
+        let cjk = format!("{}漢", "a".repeat(179));
+        assert_eq!(cjk.len(), 182);
+        let out = short(&cjk);
+        assert!(out.ends_with('…'), "{out}");
+
+        // Chaîne courte : inchangée, pas de marqueur.
+        assert_eq!(short("court"), "court");
     }
 }

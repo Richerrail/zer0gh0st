@@ -151,6 +151,9 @@ pub struct App {
     pub chat_cache: std::collections::HashMap<(usize, u16, u64), Vec<Line<'static>>>,
     /// Nombre de messages au moment où le cache a été vidé pour la dernière fois.
     pub chat_cache_len: usize,
+    /// Cache du compteur de caractères de l'historique (`estimate_tokens`).
+    /// Clé : (nombre de messages, history_epoch, longueur du dernier message).
+    pub tokens_cache: std::cell::Cell<Option<(usize, u64, usize, usize)>>,
     /// Blocs de sortie d'outil rendus : (1ʳᵉ ligne, dernière ligne, index message).
     pub block_ranges: Vec<(u16, u16, usize)>,
     /// Full-screen fun mode (chat by default).
@@ -430,6 +433,7 @@ pub async fn run(
         block_ranges: Vec::new(),
         chat_cache: std::collections::HashMap::new(),
         chat_cache_len: 0,
+        tokens_cache: std::cell::Cell::new(None),
         mode: crate::fun::Mode::Chat,
         radio: crate::fun::radio::Radio::new(),
         bintime: crate::fun::bintime::BinTime::new(),
@@ -699,6 +703,30 @@ pub async fn run(
     result
 }
 
+/// Trace de diagnostic de la boucle TUI. Activée par `ZER0_TUI_TRACE=1`.
+/// Écrit dans un fichier (stderr est le terminal, on ne peut pas y écrire).
+fn trace(msg: &str) {
+    use std::io::Write;
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        std::env::var("ZER0_TUI_TRACE")
+            .map(|v| v != "0" && !v.is_empty())
+            .unwrap_or(false)
+    });
+    if !on {
+        return;
+    }
+    let path = std::env::temp_dir().join("zer0-tui-trace.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "{:?} {msg}", std::time::SystemTime::now());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn event_loop(
     terminal: &mut ratatui::DefaultTerminal,
@@ -709,6 +737,15 @@ async fn event_loop(
 ) -> Result<()> {
     let mut ticker = tokio::time::interval(Duration::from_millis(80));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    // Repaint de sécurité. Le rendu est piloté par le drapeau `dirty` : si un
+    // réveil est manqué (ConPTY Windows peut ne pas rafraîchir l'écran tant
+    // qu'aucune touche n'arrive), la TUI reste figée sur l'avant-dernière
+    // image alors que l'état final est correct. Ce tick force un `draw` au
+    // moins une fois par seconde. `ratatui` ne réécrit que les cellules qui
+    // changent : au repos, le coût de sortie est nul.
+    let mut safety = tokio::time::interval(Duration::from_millis(1000));
+    safety.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         // Coalescence : on applique **tout** ce qui est déjà arrivé avant de
@@ -745,20 +782,39 @@ async fn event_loop(
             || !app.code_exec
             || app.resume_notice.is_some();
         if app.dirty || animating {
+            let t0 = std::time::Instant::now();
             terminal.draw(|f| draw(f, app))?;
             app.dirty = false;
+            trace(&format!(
+                "draw {}ms coalesced={coalesced} animating={animating} msgs={} streaming={}",
+                t0.elapsed().as_millis(),
+                app.messages.len(),
+                app.streaming
+            ));
         }
 
+        trace(&format!(
+            "wait dirty={} animating={animating} streaming={}",
+            app.dirty, app.streaming
+        ));
         tokio::select! {
             maybe = input_rx.recv() => {
+                trace("wake:input");
                 if let Some(ev) = maybe {
                     handle_input(ev, app, ui_tx);
                 }
             }
             maybe = ui_rx.recv() => {
+                trace("wake:ui");
                 if let Some(ev) = maybe {
                     apply_ui(ev, app, ui_tx);
                 }
+            }
+            _ = safety.tick() => {
+                // Repaint de sécurité : force un rendu même si `dirty` est faux.
+                // Corrige le gel « il faut appuyer sur une touche pour dégeler ».
+                trace("wake:safety");
+                app.dirty = true;
             }
             _ = ticker.tick(), if app.streaming
                 || app.mode != crate::fun::Mode::Chat
@@ -6822,10 +6878,48 @@ fn block_at(ranges: &[(u16, u16, usize)], line: u16) -> Option<usize> {
 }
 
 /// Ctrl+O : déplie/replie le **dernier** bloc de sortie d'outil.
+// 0ass : repli portable (corps d'origine, inchangé) — utilisé si le chemin
+// assembleur n'est pas pris (autre architecture, build portable).
+#[cfg(not(target_arch = "x86_64"))]
 fn toggle_last_tool_block(app: &mut App) {
     if let Some(i) = app.messages.iter().rposition(|m| m.role == "tool") {
         app.messages[i].expanded = !app.messages[i].expanded;
     }
+}
+
+// 0ass : implémentation assembleur (x86_64), générée et mesurée.
+#[cfg(target_arch = "x86_64")]
+#[allow(improper_ctypes_definitions)]
+#[unsafe(naked)]
+extern "C" fn toggle_last_tool_block_0ass_asm(app: &mut App) {
+    core::arch::naked_asm!(
+        "	movq	648(%rcx), %rax",
+        "	testq	%rax, %rax",
+        "	je	_0ass_toggle_last_tool_block_0ass_asm_BB613_6",
+        "	movq	640(%rcx), %rcx",
+        "	shlq	$7, %rax",
+        "	jmp	_0ass_toggle_last_tool_block_0ass_asm_BB613_2",
+        "	.p2align	4",
+        "_0ass_toggle_last_tool_block_0ass_asm_BB613_4:",
+        "	addq	$-128, %rax",
+        "	je	_0ass_toggle_last_tool_block_0ass_asm_BB613_6",
+        "_0ass_toggle_last_tool_block_0ass_asm_BB613_2:",
+        "	cmpq	$4, -112(%rcx,%rax)",
+        "	jne	_0ass_toggle_last_tool_block_0ass_asm_BB613_4",
+        "	movq	-120(%rcx,%rax), %rdx",
+        "	cmpl	$1819242356, (%rdx)",
+        "	jne	_0ass_toggle_last_tool_block_0ass_asm_BB613_4",
+        "	xorb	$1, -8(%rcx,%rax)",
+        "_0ass_toggle_last_tool_block_0ass_asm_BB613_6:",
+        "	retq",
+        options(att_syntax),
+    );
+}
+
+// 0ass : wrapper — signature publique inchangée, le reste du programme compile.
+#[cfg(target_arch = "x86_64")]
+fn toggle_last_tool_block(app: &mut App) {
+    toggle_last_tool_block_0ass_asm(app)
 }
 
 /// Résumé compact (une ligne) d'un appel d'outil : on n'affiche **jamais** tout
@@ -7725,14 +7819,30 @@ fn reset_message_views(app: &mut App) {
 
 #[allow(dead_code)]
 fn estimate_tokens(app: &App) -> usize {
+    // Le calcul parcourt tout l'historique : il est fait plusieurs fois par
+    // frame (sidebar, statut). On mémorise le total de caractères jusqu'à ce
+    // que l'historique change (nombre de messages, epoch ou dernier message).
+    let last_len = app
+        .messages
+        .last()
+        .and_then(|m| m.content.as_ref())
+        .map_or(0, |c| c.len());
+    let key = (app.messages.len(), app.history_epoch, last_len);
+    let msgs = match app.tokens_cache.get() {
+        Some((len, epoch, last, chars)) if (len, epoch, last) == key => chars,
+        _ => {
+            let chars: usize = app
+                .messages
+                .iter()
+                .filter_map(|m| m.content.as_ref())
+                .map(|c| c.chars().count())
+                .sum();
+            app.tokens_cache.set(Some((key.0, key.1, key.2, chars)));
+            chars
+        }
+    };
     // Inclut le prompt système + les schémas d'outils (sinon l'input est sous-compté).
     let sys: usize = app.system.chars().count();
-    let msgs: usize = app
-        .messages
-        .iter()
-        .filter_map(|m| m.content.as_ref())
-        .map(|c| c.chars().count())
-        .sum();
     (sys + msgs) / 4 + app.tools_tokens
 }
 
@@ -7976,6 +8086,7 @@ mod tests {
             tools_tokens: 0,
             focus_sidebar: false,
             sidebar_sel: 0,
+            tokens_cache: std::cell::Cell::new(None),
         }
     }
 

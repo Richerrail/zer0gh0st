@@ -144,44 +144,38 @@ fn legacy_source_forms(canon: &str) -> Vec<String> {
 /// le groupe gardé est renommé sous sa forme canonique. Retourne le nombre
 /// de sources supprimées/renommées.
 pub fn dedupe_sources_on(c: &Connection) -> Result<usize> {
-    let mut stmt = c.prepare("SELECT DISTINCT source FROM knowledge")?;
-    let sources: Vec<String> = stmt
-        .query_map([], |r| r.get::<_, String>(0))?
+    // Une seule requête pour les sources et leur id maximal : l'ancienne
+    // version faisait un `SELECT MAX(id)` **par source** (N+1).
+    let mut stmt = c.prepare("SELECT source, MAX(id) FROM knowledge GROUP BY source")?;
+    let sources: Vec<(String, i64)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     drop(stmt);
 
-    // Groupe par forme canonique.
-    let mut groups: std::collections::HashMap<String, Vec<String>> =
+    // Groupe par forme canonique, en conservant l'id maximal de chaque source.
+    let mut groups: std::collections::HashMap<String, Vec<(String, i64)>> =
         std::collections::HashMap::new();
-    for src in &sources {
+    for (src, max_id) in sources {
         groups
-            .entry(canonical_source(src))
+            .entry(canonical_source(&src))
             .or_default()
-            .push(src.clone());
+            .push((src, max_id));
     }
 
     let mut changed = 0usize;
     for (canon, group) in &groups {
-        if group.len() == 1 && group[0] == *canon {
+        if group.len() == 1 && group[0].0 == *canon {
             continue;
         }
         // Groupe le plus récent = max(id) le plus élevé.
-        let newest = group
+        let Some(keep) = group
             .iter()
-            .map(|src| {
-                let max_id: i64 = c
-                    .query_row(
-                        "SELECT COALESCE(MAX(id), 0) FROM knowledge WHERE source = ?1",
-                        params![src],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0);
-                (max_id, src.clone())
-            })
-            .max_by_key(|(id, _)| *id)
-            .map(|(_, src)| src);
-        let Some(keep) = newest else { continue };
-        for src in group {
+            .max_by_key(|(_, max_id)| *max_id)
+            .map(|(src, _)| src.clone())
+        else {
+            continue;
+        };
+        for (src, _) in group {
             if src == &keep {
                 continue;
             }
@@ -273,14 +267,12 @@ pub fn drop_source(pattern: &str) -> Result<usize> {
 /// Sans ça, un livre volumineux peut fournir les 3 extraits injectés à lui seul
 /// et masquer tout le reste de la base.
 pub fn one_per_source(hits: Vec<Hit>) -> Vec<Hit> {
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut out = Vec::with_capacity(hits.len());
     for h in hits {
-        if seen.contains(&h.source) {
-            continue;
+        if seen.insert(h.source.clone()) {
+            out.push(h);
         }
-        seen.push(h.source.clone());
-        out.push(h);
     }
     out
 }
@@ -434,14 +426,6 @@ fn f32_to_blob(v: &[f32]) -> Vec<u8> {
         b.extend_from_slice(&f.to_le_bytes());
     }
     b
-}
-
-fn blob_to_f32(b: &[u8]) -> Vec<f32> {
-    b.as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect()
 }
 
 // --------------------------------------------------------------------- search
@@ -842,6 +826,67 @@ pub async fn search(query: &str, limit: usize) -> (Vec<Hit>, Option<String>) {
     )
 }
 
+/// En dessous de ce nombre de vecteurs, le scoring reste séquentiel.
+const PARALLEL_SCORE_MIN: usize = 256;
+/// Plafond de threads pour ne pas saturer la machine sur un scan ponctuel.
+const PARALLEL_SCORE_MAX_THREADS: usize = 8;
+
+/// Compare deux scores pour un tri décroissant, avec tie-break par id.
+fn by_score_desc(a: &(i64, f32), b: &(i64, f32)) -> std::cmp::Ordering {
+    b.1.partial_cmp(&a.1)
+        .unwrap_or(std::cmp::Ordering::Equal)
+        .then_with(|| a.0.cmp(&b.0))
+}
+
+/// Score cosinus des embeddings. Décode chaque BLOB dans un buffer réutilisé
+/// (pas de `Vec` par ligne) et répartit le travail sur plusieurs threads
+/// au-delà d'un seuil. Le résultat reste dans l'ordre des lignes.
+fn score_rows(qv: &[f32], rows: &[(i64, Vec<u8>)]) -> Vec<(i64, f32)> {
+    fn score_into(qv: &[f32], part: &[(i64, Vec<u8>)], out: &mut Vec<(i64, f32)>) {
+        let mut buf = Vec::with_capacity(qv.len());
+        for (id, blob) in part {
+            buf.clear();
+            buf.extend(
+                blob.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c)),
+            );
+            out.push((*id, cosine(qv, &buf)));
+        }
+    }
+
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(PARALLEL_SCORE_MAX_THREADS);
+    if rows.len() < PARALLEL_SCORE_MIN || threads <= 1 {
+        let mut out = Vec::with_capacity(rows.len());
+        score_into(qv, rows, &mut out);
+        return out;
+    }
+    let chunk = rows.len().div_ceil(threads);
+    let mut out = Vec::with_capacity(rows.len());
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = rows
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    let mut local = Vec::with_capacity(part.len());
+                    score_into(qv, part, &mut local);
+                    local
+                })
+            })
+            .collect();
+        for handle in handles {
+            if let Ok(local) = handle.join() {
+                out.extend(local);
+            }
+        }
+    });
+    out
+}
+
 /// Partie 100 % synchrone de la recherche (exécutée hors du runtime async).
 fn search_blocking(
     query: &str,
@@ -872,12 +917,15 @@ fn search_blocking(
                     mapped
                 });
             if let Ok(rows) = rows {
-                let mut vec_scores: Vec<(i64, f32)> = rows
-                    .into_iter()
-                    .map(|(id, v)| (id, cosine(&qv, &blob_to_f32(&v))))
-                    .collect();
-                vec_scores
-                    .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                let mut vec_scores = score_rows(&qv, &rows);
+                if limit == 0 {
+                    vec_scores.clear();
+                } else if vec_scores.len() > limit {
+                    // Garder le top `limit` sans trier toute la base.
+                    vec_scores.select_nth_unstable_by(limit, by_score_desc);
+                    vec_scores.truncate(limit);
+                }
+                vec_scores.sort_by(by_score_desc);
                 for (id, s) in vec_scores.into_iter().take(limit) {
                     if let Some(h) = hits.iter_mut().find(|h| h.id == id) {
                         h.score = (h.score + s).max(h.score);
@@ -1418,6 +1466,24 @@ mod tests {
             params![sujet, contenu, source],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn score_rows_is_ordered_and_matches_cosine() {
+        let qv = vec![1.0f32, 2.0, 3.0];
+        let rows: Vec<(i64, Vec<u8>)> = (0..600)
+            .map(|i| {
+                let v = vec![i as f32 * 0.01, 1.0, 0.5];
+                (i as i64, f32_to_blob(&v))
+            })
+            .collect();
+        let scored = score_rows(&qv, &rows);
+        assert_eq!(scored.len(), rows.len());
+        for (i, (id, score)) in scored.iter().enumerate() {
+            assert_eq!(*id, i as i64);
+            let v = vec![i as f32 * 0.01, 1.0, 0.5];
+            assert!((*score - cosine(&qv, &v)).abs() < 1e-5, "row {i}");
+        }
     }
 
     /// M6 : le mode de recherche doit être dit sans ambiguïté, pas « hybride »

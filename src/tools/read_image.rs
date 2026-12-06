@@ -1,5 +1,6 @@
 use serde_json::json;
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use super::ToolSpec;
@@ -27,7 +28,16 @@ pub fn spec() -> ToolSpec {
 }
 
 /// Langues installées (best effort : `/usr/share/tessdata` ou `TESSDATA_PREFIX`).
-pub fn available_langs() -> Vec<String> {
+///
+/// Mise en cache : sur Windows/macOS, le dossier `/usr/share/tessdata` est
+/// absent et la liste est obtenue en lançant `tesseract --list-langs`. Sans
+/// cache, cet exécutable était lancé à **chaque** OCR.
+pub fn available_langs() -> &'static [String] {
+    static LANGS: OnceLock<Vec<String>> = OnceLock::new();
+    LANGS.get_or_init(scan_available_langs).as_slice()
+}
+
+fn scan_available_langs() -> Vec<String> {
     let dir = std::env::var("TESSDATA_PREFIX")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| std::path::PathBuf::from("/usr/share/tessdata"));
@@ -144,7 +154,7 @@ pub async fn run(args: &str) -> String {
     }
 
     let available = available_langs();
-    let (lang, missing) = resolve_langs(lang, &available);
+    let (lang, missing) = resolve_langs(lang, available);
     let mut cmd = {
         let mut c = tokio::process::Command::new("tesseract");
         c.arg(path)

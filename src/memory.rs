@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config;
@@ -42,6 +43,60 @@ pub fn load() -> Vec<MemoryEntry> {
         .collect()
 }
 
+/// Cache des entrées parsées, invalidé par `(mtime, taille)` du JSONL.
+struct LoadCache {
+    stamp: (u64, u64),
+    entries: Arc<Vec<MemoryEntry>>,
+}
+
+static LOAD_CACHE: OnceLock<Mutex<Option<LoadCache>>> = OnceLock::new();
+
+fn load_cache() -> &'static Mutex<Option<LoadCache>> {
+    LOAD_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn invalidate_cache() {
+    if let Ok(mut guard) = load_cache().lock() {
+        *guard = None;
+    }
+}
+
+fn file_stamp() -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(store_path()).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos() as u64;
+    Some((mtime, meta.len()))
+}
+
+/// Version mémorisée pour la recherche : évite de relire/parser le JSONL à
+/// chaque `memory_search`. Les écritures invalident explicitement le cache.
+fn load_cached() -> Arc<Vec<MemoryEntry>> {
+    let stamp = file_stamp();
+    if let Some(stamp) = stamp {
+        if let Ok(guard) = load_cache().lock() {
+            if let Some(cache) = &*guard {
+                if cache.stamp == stamp {
+                    return cache.entries.clone();
+                }
+            }
+        }
+    }
+    let entries = Arc::new(load());
+    if let Some(stamp) = stamp {
+        if let Ok(mut guard) = load_cache().lock() {
+            *guard = Some(LoadCache {
+                stamp,
+                entries: entries.clone(),
+            });
+        }
+    }
+    entries
+}
+
 fn rewrite(entries: &[MemoryEntry]) -> Result<()> {
     let p = store_path();
     if let Some(dir) = p.parent() {
@@ -53,6 +108,7 @@ fn rewrite(entries: &[MemoryEntry]) -> Result<()> {
         out.push('\n');
     }
     std::fs::write(&p, out)?;
+    invalidate_cache();
     // La memoire contient des faits durables : lisible par le proprietaire.
     crate::platform::restrict_permissions(&p, false)?;
     Ok(())
@@ -168,6 +224,7 @@ fn append(e: &MemoryEntry) -> Result<()> {
     }
     let mut f = OpenOptions::new().create(true).append(true).open(&p)?;
     writeln!(f, "{}", serde_json::to_string(e)?)?;
+    invalidate_cache();
     Ok(())
 }
 
@@ -327,10 +384,19 @@ pub struct SearchOutcome {
     pub embedders_seen: Vec<String>,
 }
 
+/// Classe deux entrées mémoire par score décroissant (tie-break par id).
+fn rank_by_score(a: &(f32, &MemoryEntry), b: &(f32, &MemoryEntry)) -> std::cmp::Ordering {
+    b.0.partial_cmp(&a.0)
+        .unwrap_or(std::cmp::Ordering::Equal)
+        .then_with(|| a.1.id.cmp(&b.1.id))
+}
+
 pub async fn search(query: &str, k: usize) -> SearchOutcome {
-    // `load()` lit un JSONL : hors du worker async (la recherche mémoire peut
-    // être appelée à chaque tour par l'outil `memory_search`).
-    let entries = tokio::task::spawn_blocking(load).await.unwrap_or_default();
+    // `load_cached()` parse le JSONL hors du worker async ; le cache évite de
+    // relire tout le fichier à chaque `memory_search`.
+    let entries = tokio::task::spawn_blocking(load_cached)
+        .await
+        .unwrap_or_default();
     let total = entries.len();
     let probeable = entries.iter().filter(|e| e.trigger.is_some()).count();
 
@@ -355,7 +421,13 @@ pub async fn search(query: &str, k: usize) -> SearchOutcome {
                     .filter(|e| e.embedder.as_deref() == Some(qe.as_str()) && e.vector.is_some())
                     .map(|e| (cosine(&qv, e.vector.as_ref().unwrap()), e))
                     .collect();
-                scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                if k == 0 {
+                    scored.clear();
+                } else if scored.len() > k {
+                    scored.select_nth_unstable_by(k, rank_by_score);
+                    scored.truncate(k);
+                }
+                scored.sort_by(rank_by_score);
                 hits = scored
                     .into_iter()
                     .take(k)
@@ -399,7 +471,13 @@ pub async fn search(query: &str, k: usize) -> SearchOutcome {
             .filter(|e| e.text.to_ascii_lowercase().contains(&q))
             .map(|e| (1.0, e))
             .collect();
-        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        if k == 0 {
+            scored.clear();
+        } else if scored.len() > k {
+            scored.select_nth_unstable_by(k, rank_by_score);
+            scored.truncate(k);
+        }
+        scored.sort_by(rank_by_score);
         hits = scored
             .into_iter()
             .take(k)

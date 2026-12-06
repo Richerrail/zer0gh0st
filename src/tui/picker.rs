@@ -39,6 +39,8 @@ pub struct Picker {
     pub target: Option<String>,
     pub title: String,
     pub items: Vec<Item>,
+    /// Formes minuscules précalculées (id, label, note) pour le filtre.
+    lower: Vec<(String, String, String)>,
     pub filter: String,
     pub sel: usize,
     pub kind: Kind,
@@ -47,10 +49,21 @@ pub struct Picker {
 impl Picker {
     pub fn new(title: impl Into<String>, items: Vec<Item>, kind: Kind) -> Self {
         let sel = 0;
+        let lower = items
+            .iter()
+            .map(|it| {
+                (
+                    it.id.to_lowercase(),
+                    it.label.to_lowercase(),
+                    it.note.to_lowercase(),
+                )
+            })
+            .collect();
         Self {
             target: None,
             title: title.into(),
             items,
+            lower,
             filter: String::new(),
             sel,
             kind,
@@ -63,11 +76,16 @@ impl Picker {
         self.items
             .iter()
             .enumerate()
-            .filter(|(_, it)| {
-                f.is_empty()
-                    || it.id.to_lowercase().contains(&f)
-                    || it.label.to_lowercase().contains(&f)
-                    || it.note.to_lowercase().contains(&f)
+            .filter(|(i, _)| {
+                if f.is_empty() {
+                    return true;
+                }
+                self.lower
+                    .get(*i)
+                    .map(|(id, label, note)| {
+                        id.contains(&f) || label.contains(&f) || note.contains(&f)
+                    })
+                    .unwrap_or(false)
             })
             .map(|(i, _)| i)
             .collect()

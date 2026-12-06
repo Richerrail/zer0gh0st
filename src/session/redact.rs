@@ -35,12 +35,18 @@ fn may_contain_secret(s: &str) -> bool {
     if s.contains("-----BEGIN ") || s.contains("sk-") || s.contains("ghp_") || s.contains("AKIA") {
         return true;
     }
-    let lower = s.to_ascii_lowercase();
-    [
+    // Recherche ASCII insensible à la casse **sans allocation** : l'ancienne
+    // version copiait tout le texte en minuscules à chaque message persisté.
+    const KEYS: &[&str] = &[
         "api_key", "apikey", "api-key", "token", "secret", "password",
-    ]
-    .iter()
-    .any(|key| lower.contains(key))
+    ];
+    let bytes = s.as_bytes();
+    KEYS.iter().any(|key| {
+        let k = key.as_bytes();
+        bytes
+            .windows(k.len())
+            .any(|window| window.eq_ignore_ascii_case(k))
+    })
 }
 
 fn redact_pem(s: &str) -> String {
@@ -75,7 +81,7 @@ fn redact_prefixed(s: &str, prefix: &str) -> String {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if s[i..].starts_with(prefix) {
+        if bytes[i..].starts_with(prefix.as_bytes()) {
             // Longueur minimale du token après le préfixe.
             let min = prefix.len() + 16;
             let mut end = (i + min).min(bytes.len());
