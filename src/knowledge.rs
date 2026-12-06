@@ -11,7 +11,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
+use tokio::sync::oneshot;
 
 use crate::mods;
 use crate::util::cosine;
@@ -201,6 +203,7 @@ pub fn dedupe_sources_on(c: &Connection) -> Result<usize> {
         // Un dedupe est rare ; forcer une ré-ingestion est plus sûr que de
         // risquer de sauter un fichier mal indexé.
         c.execute("DELETE FROM ingest_state", [])?;
+        invalidate_history_cache();
     }
     Ok(changed)
 }
@@ -239,6 +242,7 @@ pub fn purge_missing_on<F: Fn(&str) -> bool>(c: &Connection, exists: F) -> Resul
             c.execute("DELETE FROM ingest_state WHERE source = ?1", params![src])?;
         }
     }
+    invalidate_history_cache();
     if !missing.is_empty() {
         c.execute(
             "INSERT INTO knowledge_fts(knowledge_fts) VALUES('rebuild')",
@@ -261,6 +265,7 @@ pub fn drop_source_on(c: &Connection, pattern: &str) -> Result<usize> {
         "DELETE FROM ingest_state WHERE source LIKE ?1",
         params![pat],
     )?;
+    invalidate_history_cache();
     if n > 0 {
         c.execute(
             "INSERT INTO knowledge_fts(knowledge_fts) VALUES('rebuild')",
@@ -300,12 +305,76 @@ pub fn one_per_source(hits: Vec<Hit>) -> Vec<Hit> {
     out
 }
 
+#[derive(Default)]
+struct DbInitState {
+    initialized: bool,
+    wal_checked: bool,
+    legacy_checked: bool,
+}
+
+type DbInitMap = Mutex<HashMap<PathBuf, DbInitState>>;
+
+fn db_init_state() -> &'static DbInitMap {
+    static M: OnceLock<DbInitMap> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub(crate) fn open() -> Result<Connection> {
     let path = db_path();
     let c = Connection::open(&path)?;
-    init(&c)?;
-    check_schema(&c, &path)?;
-    import_legacy_if_empty(&c, &path);
+    c.busy_timeout(std::time::Duration::from_secs(5))?;
+
+    // `synchronous` est une propriété de connexion : il doit être réappliqué
+    // à chaque ouverture, même quand le reste est déjà initialisé.
+    c.pragma_update(None, "synchronous", "NORMAL")?;
+
+    let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version > KB_SCHEMA_VERSION {
+        return Err(anyhow!(
+            "base de connaissance {} créée par une version plus récente \
+             (schéma {version} > {KB_SCHEMA_VERSION}) — mets à jour ZER0|GH0ST",
+            path.display()
+        ));
+    }
+
+    let mut map = db_init_state().lock().unwrap_or_else(|e| e.into_inner());
+    let state = map.entry(path.clone()).or_default();
+
+    // Base recréée/remplacée ou version différente : on réinitialise l'état.
+    if version != KB_SCHEMA_VERSION {
+        state.initialized = false;
+        state.legacy_checked = false;
+    }
+
+    if !state.initialized {
+        // A + B + métadonnées : une fois par chemin et par process.
+        init(&c)?;
+        if version < KB_SCHEMA_VERSION {
+            c.pragma_update(None, "user_version", KB_SCHEMA_VERSION)?;
+        }
+        state.initialized = true;
+        state.wal_checked = true;
+        state.legacy_checked = false;
+    }
+
+    if !state.wal_checked {
+        // WAL est persistant dans le fichier : vérification une seule fois.
+        let mode: String = c
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap_or_default();
+        if !mode.eq_ignore_ascii_case("wal") {
+            c.pragma_update(None, "journal_mode", "WAL")?;
+        }
+        state.wal_checked = true;
+    }
+
+    if !state.legacy_checked {
+        // D : une seule fois par chemin et par process.
+        import_legacy_if_empty(&c, &path);
+        state.legacy_checked = true;
+    }
+
+    drop(map);
     Ok(c)
 }
 
@@ -321,10 +390,10 @@ pub(crate) fn open() -> Result<Connection> {
 /// Les **vecteurs** ne sont pas importés (leurs identifiants référencent
 /// l'ancienne base) : il faut relancer `kb ingest --embed` pour les recalculer.
 fn import_legacy_if_empty(c: &Connection, current: &Path) {
-    let local: i64 = c
-        .query_row("SELECT COUNT(*) FROM knowledge", [], |r| r.get(0))
-        .unwrap_or(0);
-    if local > 0 {
+    let has_rows: bool = c
+        .query_row("SELECT EXISTS(SELECT 1 FROM knowledge)", [], |r| r.get(0))
+        .unwrap_or(false);
+    if has_rows {
         return;
     }
     let legacy = crate::mods::project_root().join("knowledge.db");
@@ -363,21 +432,6 @@ fn import_legacy_if_empty(c: &Connection, current: &Path) {
 }
 
 /// Refuse d'écrire dans une base créée par un binaire plus récent.
-fn check_schema(c: &Connection, path: &Path) -> Result<()> {
-    let v: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if v > KB_SCHEMA_VERSION {
-        return Err(anyhow!(
-            "base de connaissance {} créée par une version plus récente \
-             (schéma {v} > {KB_SCHEMA_VERSION}) — mets à jour ZER0|GH0ST",
-            path.display()
-        ));
-    }
-    if v < KB_SCHEMA_VERSION {
-        c.pragma_update(None, "user_version", KB_SCHEMA_VERSION)?;
-    }
-    Ok(())
-}
-
 fn init(c: &Connection) -> Result<()> {
     c.execute_batch(
         "PRAGMA journal_mode=WAL;
@@ -1868,12 +1922,199 @@ pub async fn add(source: &str, sujet: &str, text: &str, embed: bool) -> Result<(
         }
         prune_orphans_on(&c)?;
         c.execute_batch("COMMIT")?;
+        invalidate_history_cache();
         Ok(())
     })
     .await
     .map_err(|e| anyhow!("écriture KB interrompue: {e}"))??;
 
     Ok((n, embedded))
+}
+
+/// Indexe plusieurs textes en **une seule transaction**.
+///
+/// Utilisé par la compaction : chaque ancien message reçoit sa propre `source`
+/// (hash de contenu), donc ré-ajouter la même source remplace ses chunks au
+/// lieu de les dupliquer. Une seule ouverture de base et un seul prune final,
+/// au lieu d'un `add` complet par message.
+/// Cache mémoire des sources `history:` déjà vérifiées.
+/// `true` = présente dans `knowledge`, `false` = vérifiée absente.
+type HistoryCache = Mutex<HashMap<String, bool>>;
+
+fn history_cache() -> &'static HistoryCache {
+    static C: OnceLock<HistoryCache> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// À appeler après toute suppression/renommage de sources.
+pub(crate) fn invalidate_history_cache() {
+    if let Ok(mut c) = history_cache().lock() {
+        c.clear();
+    }
+}
+
+/// Toutes les sources sont-elles déjà connues comme présentes ?
+/// Permet d'éviter complètement l'ouverture SQLite sur une compaction à vide.
+fn all_history_cached(items: &[(String, String, String)]) -> bool {
+    let Ok(cache) = history_cache().lock() else {
+        return false;
+    };
+    !items.is_empty()
+        && items.iter().all(|(source, _, _)| {
+            let source = canonical_source(source);
+            cache.get(&source) == Some(&true)
+        })
+}
+
+struct AddRequest {
+    items: Vec<(String, String, String)>,
+    skip_existing: bool,
+    reply: oneshot::Sender<Result<(usize, usize)>>,
+}
+
+static ADD_WORKER: OnceLock<Mutex<Option<mpsc::Sender<AddRequest>>>> = OnceLock::new();
+
+fn add_worker_sender() -> Result<mpsc::Sender<AddRequest>> {
+    let slot = ADD_WORKER.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(tx) = guard.as_ref() {
+        return Ok(tx.clone());
+    }
+
+    let (tx, rx) = mpsc::channel::<AddRequest>();
+    std::thread::Builder::new()
+        .name("zer0-kb-writer".into())
+        .spawn(move || {
+            let c = match open() {
+                Ok(c) => c,
+                Err(e) => {
+                    let msg = format!("{e}");
+                    while let Ok(req) = rx.recv() {
+                        let _ = req.reply.send(Err(anyhow!("{}", msg)));
+                    }
+                    return;
+                }
+            };
+            while let Ok(req) = rx.recv() {
+                let result = add_many_on(&c, &req.items, req.skip_existing);
+                let _ = req.reply.send(result);
+            }
+        })
+        .map_err(|e| anyhow!("thread KB: {e}"))?;
+
+    *guard = Some(tx.clone());
+    Ok(tx)
+}
+
+pub async fn add_many(
+    items: Vec<(String, String, String)>,
+    skip_existing: bool,
+) -> Result<(usize, usize)> {
+    if items.is_empty() {
+        return Ok((0, 0));
+    }
+    // Early-out : aucune ouverture de base ni transaction si tout est déjà vu.
+    if skip_existing && all_history_cached(&items) {
+        return Ok((0, items.len()));
+    }
+
+    // Thread d'écriture dédié : une seule connexion, requêtes sérialisées.
+    let sender = add_worker_sender()?;
+    let (reply, rx) = oneshot::channel();
+    sender
+        .send(AddRequest {
+            items,
+            skip_existing,
+            reply,
+        })
+        .map_err(|_| anyhow!("worker KB arrêté"))?;
+    rx.await.map_err(|_| anyhow!("worker KB interrompu"))?
+}
+
+fn add_many_on(
+    c: &Connection,
+    items: &[(String, String, String)],
+    skip_existing: bool,
+) -> Result<(usize, usize)> {
+    c.execute_batch("BEGIN")?;
+    let sources: Vec<String> = items
+        .iter()
+        .map(|(source, _, _)| canonical_source(source))
+        .collect();
+
+    let mut skip = vec![false; items.len()];
+    if skip_existing {
+        let mut guard = history_cache().lock().unwrap_or_else(|e| e.into_inner());
+        // Ne charger que les sources entrantes inconnues, par lots : pas de
+        // scan de tout l'historique (H) à chaque compaction.
+        let unknown: Vec<&String> = sources.iter().filter(|s| !guard.contains_key(*s)).collect();
+        for batch in unknown.chunks(500) {
+            let placeholders = vec!["?"; batch.len()].join(",");
+            let sql = format!("SELECT source FROM knowledge WHERE source IN ({placeholders})");
+            let mut stmt = c.prepare(&sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(batch.iter().map(|s| s.as_str())),
+                |r| r.get::<_, String>(0),
+            )?;
+            for row in rows {
+                guard.insert(row?, true);
+            }
+            for source in batch {
+                guard.entry(source.to_string()).or_insert(false);
+            }
+        }
+        for (i, source) in sources.iter().enumerate() {
+            skip[i] = guard.get(source) == Some(&true);
+        }
+    }
+
+    let mut del = c.prepare_cached("DELETE FROM knowledge WHERE source = ?1")?;
+    let mut del_state = c.prepare_cached("DELETE FROM ingest_state WHERE source = ?1")?;
+    let mut stmt_knowledge =
+        c.prepare_cached("INSERT INTO knowledge(sujet, contenu, source) VALUES (?1, ?2, ?3)")?;
+    let mut stmt_fts =
+        c.prepare_cached("INSERT INTO knowledge_fts(rowid, sujet, contenu) VALUES (?1, ?2, ?3)")?;
+
+    let mut total = 0usize;
+    let mut skipped = 0usize;
+    let mut updated: Vec<(String, bool)> = Vec::new();
+    for (idx, (_, sujet, text)) in items.iter().enumerate() {
+        let source = &sources[idx];
+        if skip_existing && skip[idx] {
+            skipped += 1;
+            continue;
+        }
+        del.execute(params![source])?;
+        del_state.execute(params![source])?;
+        let mut count = 0usize;
+        for ch in chunks(text, CHUNK_BYTES) {
+            if ch.trim().is_empty() {
+                continue;
+            }
+            stmt_knowledge.execute(params![sujet, ch, source])?;
+            let id = c.last_insert_rowid();
+            stmt_fts.execute(params![id, sujet, ch])?;
+            count += 1;
+        }
+        total += count;
+        if skip_existing {
+            updated.push((source.to_string(), count > 0));
+        }
+    }
+    // Aucun embedding n'est créé ici : le trigger de suppression s'occupe des
+    // anciens vecteurs. Pas besoin de `prune_orphans_on` (O(E)).
+    c.execute_batch("COMMIT")?;
+
+    if skip_existing {
+        let mut guard = history_cache().lock().unwrap_or_else(|e| e.into_inner());
+        for (source, exists) in updated {
+            guard.insert(source, exists);
+        }
+    } else {
+        // Remplacements/suppressions : le cache peut devenir faux.
+        invalidate_history_cache();
+    }
+    Ok((total, skipped))
 }
 
 /// Reconstruit l'index FTS5.
@@ -2148,6 +2389,65 @@ mod tests {
         assert_eq!(cache_bytes_on(&c).unwrap(), 16);
         assert_eq!(c.execute("DELETE FROM embedding_cache", []).unwrap(), 1);
         assert_eq!(cache_bytes_on(&c).unwrap(), 0);
+    }
+
+    #[test]
+    fn early_out_detects_all_cached_sources() {
+        invalidate_history_cache();
+        let items = vec![("history:1".to_string(), "user".to_string(), "a".to_string())];
+        assert!(!all_history_cached(&items));
+        history_cache()
+            .lock()
+            .unwrap()
+            .insert(canonical_source("history:1"), true);
+        assert!(all_history_cached(&items));
+        invalidate_history_cache();
+    }
+
+    #[test]
+    fn add_many_indexes_all_sources_and_is_idempotent() {
+        invalidate_history_cache();
+        let c = mem_db();
+        let items = vec![
+            (
+                "history:1".to_string(),
+                "user".to_string(),
+                "bonjour le monde".to_string(),
+            ),
+            (
+                "history:2".to_string(),
+                "assistant".to_string(),
+                "réponse utile".to_string(),
+            ),
+        ];
+        assert_eq!(add_many_on(&c, &items, false).unwrap(), (2, 0));
+        let rows: i64 = c
+            .query_row("SELECT COUNT(*) FROM knowledge", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 2);
+
+        // Ré-indexer les mêmes sources remplace, ne duplique pas.
+        assert_eq!(add_many_on(&c, &items, false).unwrap(), (2, 0));
+        let rows: i64 = c
+            .query_row("SELECT COUNT(*) FROM knowledge", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 2);
+
+        // Avec le cache d'existence, les mêmes sources sont sautées.
+        assert_eq!(add_many_on(&c, &items, true).unwrap(), (0, 2));
+
+        // Une nouvelle source est insérée, les deux anciennes sont sautées.
+        let mut more = items.clone();
+        more.push((
+            "history:3".to_string(),
+            "user".to_string(),
+            "nouveau message".to_string(),
+        ));
+        assert_eq!(add_many_on(&c, &more, true).unwrap(), (1, 2));
+        let rows: i64 = c
+            .query_row("SELECT COUNT(*) FROM knowledge", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 3);
     }
 
     #[test]

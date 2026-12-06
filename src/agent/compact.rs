@@ -1,6 +1,19 @@
 use crate::agent::history::ChatMessage;
 use crate::llm::llama::{ChatError, ChatOptions};
 use crate::route::Endpoint;
+use sha2::{Digest, Sha256};
+
+/// Source stable et unique par ancien message indexé dans la base.
+///
+/// `history:<sha256(role + contenu)>` : deux compactions successives du même
+/// message remplacent ses chunks au lieu de les dupliquer.
+fn history_source(role: &str, content: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(role.as_bytes());
+    h.update(b"\0");
+    h.update(content.as_bytes());
+    format!("history:{:x}", h.finalize())
+}
 
 /// Rough token estimate (chars / 4).
 pub fn estimate_tokens(messages: &[ChatMessage]) -> usize {
@@ -109,13 +122,17 @@ pub async fn compact_now(
                 // RAG : indexe les anciens tours dans knowledge.db (best-effort,
                 // sans embeddings) pour les ré-injecter par pertinence aux tours
                 // suivants — le contexte ne grossit plus, on retrouve l'utile.
+                let mut items = Vec::new();
                 for m in &messages[..split] {
                     if let Some(c) = &m.content {
                         if c.trim().is_empty() {
                             continue;
                         }
-                        let _ = crate::knowledge::add("history", &m.role, c, false).await;
+                        items.push((history_source(&m.role, c), m.role.clone(), c.clone()));
                     }
+                }
+                if !items.is_empty() {
+                    let _ = crate::knowledge::add_many(items, true).await;
                 }
                 let mut out = Vec::with_capacity(recent.len() + 1);
                 out.push(ChatMessage::assistant(
@@ -148,6 +165,22 @@ pub async fn compact_now(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_sources_are_stable_and_unique() {
+        assert_eq!(
+            history_source("user", "même message"),
+            history_source("user", "même message")
+        );
+        assert_ne!(
+            history_source("user", "même message"),
+            history_source("assistant", "même message")
+        );
+        assert_ne!(
+            history_source("user", "même message"),
+            history_source("user", "autre message")
+        );
+    }
 
     /// B6 : seuil unique = 60 % de la fenêtre, plancher 4 000.
     #[test]
