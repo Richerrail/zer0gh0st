@@ -431,6 +431,9 @@ zer0 kb embed status         # serveur, modèle, empreinte
   local en arrière-plan au démarrage de la TUI/mode `--once`. Il est ignoré si
   `llama-server` ou le GGUF manquent, ou si la RAM disponible est sous
   `ZER0_EMBED_WARM_MIN_MB` (2560 Mio par défaut) — pensé pour les machines 4 Go.
+  Si un serveur **déjà lancé par zer0** tourne encore (marqueur PID), il est
+  adopté : veille et garde-fou s'appliquent. Un serveur lancé manuellement n'est
+  jamais adopté ni arrêté.
 - **Mode veille** : `idle_stop_minutes` (défaut 5, `0` désactive) arrête
   l'embedder **lancé par zer0** après N minutes sans chat. Un serveur démarré
   manuellement (`kb embed start`) n'est jamais arrêté. Le message suivant le

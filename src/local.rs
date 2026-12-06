@@ -1162,6 +1162,15 @@ fn min_available_bytes() -> u64 {
         .saturating_mul(1024 * 1024)
 }
 
+/// Vrai si un serveur d'embedding **lancé par zer0** tourne encore
+/// (marqueur PID présent et processus possédé par zer0).
+fn embed_owned_by_zer0() -> bool {
+    let Some(owned) = read_pid_at(&embed_pid_path()) else {
+        return false;
+    };
+    is_owned_llama(&owned)
+}
+
 /// Démarre l'embedder local en arrière-plan **si** l'utilisateur l'a demandé
 /// (`embeddings.warm_start = true`) et si les garde-fous sont respectés :
 /// `llama-server` + GGUF présents, RAM disponible suffisante (machine 4 Go
@@ -1173,8 +1182,13 @@ pub async fn warm_start_embed_if_allowed() -> Option<String> {
         return None;
     }
     let model = e.model?;
-    // Déjà actif (lancé par nous ou par l'utilisateur) : ne rien faire.
+    // Déjà actif : s'il porte notre marqueur PID, on l'adopte pour que la
+    // veille et le garde-fou mémoire s'appliquent. Un serveur manuel (sans
+    // marqueur) reste intouché.
     if embed_available().await {
+        if embed_owned_by_zer0() {
+            STARTED_BY_US.store(true, Ordering::Relaxed);
+        }
         return None;
     }
     if server_bin().is_none() || !embed_model_path(&model).is_file() {
