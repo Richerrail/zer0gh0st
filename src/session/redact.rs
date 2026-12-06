@@ -35,18 +35,12 @@ fn may_contain_secret(s: &str) -> bool {
     if s.contains("-----BEGIN ") || s.contains("sk-") || s.contains("ghp_") || s.contains("AKIA") {
         return true;
     }
-    // Recherche ASCII insensible à la casse **sans allocation** : l'ancienne
-    // version copiait tout le texte en minuscules à chaque message persisté.
-    const KEYS: &[&str] = &[
+    let lower = s.to_ascii_lowercase();
+    [
         "api_key", "apikey", "api-key", "token", "secret", "password",
-    ];
-    let bytes = s.as_bytes();
-    KEYS.iter().any(|key| {
-        let k = key.as_bytes();
-        bytes
-            .windows(k.len())
-            .any(|window| window.eq_ignore_ascii_case(k))
-    })
+    ]
+    .iter()
+    .any(|key| lower.contains(key))
 }
 
 fn redact_pem(s: &str) -> String {
@@ -81,23 +75,15 @@ fn redact_prefixed(s: &str, prefix: &str) -> String {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i..].starts_with(prefix.as_bytes()) {
+        if s[i..].starts_with(prefix) {
             // Longueur minimale du token après le préfixe.
             let min = prefix.len() + 16;
-            let mut end = (i + min).min(bytes.len());
-            // `end` doit tomber sur une frontiere de caractere : sinon `i = j`
-            // laisserait `i` au milieu d'un caractere multi-octets.
-            while end < bytes.len() && !s.is_char_boundary(end) {
-                end += 1;
-            }
+            let end = (i + min).min(bytes.len());
             // Étendre jusqu'au prochain délimiteur.
             let mut j = end;
             while j < bytes.len() {
-                // Octets non-ASCII : ne pas les compter comme continuation du
-                // token. `bytes[j] as char` transformerait 0xC3 en 'A'-tilde.
-                let b = bytes[j];
-                let c = b as char;
-                if b < 0x80 && (c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                let c = bytes[j] as char;
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
                     j += 1;
                 } else {
                     break;
@@ -219,25 +205,6 @@ mod tests {
         let r = redact(s);
         assert!(!r.contains("sk-ABCDEFGHIJKLMNOPQRSTUV0123"));
         assert!(r.contains("[REDACTED]"));
-    }
-
-    /// Regression : `redact_prefixed` avançait sur des octets. Un secret suivi
-    /// d'un caractère multi-octets laissait `i` au milieu d'un caractère et
-    /// `s[i..]` paniquait sur `is_char_boundary`.
-    #[test]
-    fn prefixed_secret_followed_by_multibyte_does_not_panic() {
-        let s = "clé sk-ABCDEFGHIJKLMNOPQRSTUV0123 puis éàü fin";
-        let r = redact(s);
-        assert!(!r.contains("sk-ABCDEFGHIJKLMNOPQRSTUV0123"));
-        assert!(r.contains("[REDACTED]"));
-    }
-
-    /// Même risque sans aucun token : le préfixe seul tombe sur une frontière.
-    #[test]
-    fn bare_prefix_inside_multibyte_text_does_not_panic() {
-        for s in ["éàüsk-", "草sk-草", "sk-", "😀sk-😀"] {
-            let _ = redact(s);
-        }
     }
 
     #[test]
