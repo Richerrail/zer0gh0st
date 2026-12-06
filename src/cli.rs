@@ -39,9 +39,10 @@ struct Cli {
     no_tools: bool,
 
     /// Cap the number of tokens generated per model call.
-    /// Kept low by default: many providers count the *reserved* output against
-    /// the rate limit, so a huge value burns free-tier quota fast.
-    #[arg(long, default_value_t = 8192)]
+    /// Kept moderate by default: many providers count the *reserved* output
+    /// against the rate limit, so a huge value burns free-tier quota fast.
+    /// Les modèles `:free` restent plafonnés à 2048 par `effective_max_tokens`.
+    #[arg(long, default_value_t = 16384)]
     max_tokens: u32,
 
     /// Enable the model's reasoning/thinking mode (much slower on weak CPUs).
