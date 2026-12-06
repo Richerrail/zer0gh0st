@@ -378,7 +378,12 @@ fn init(c: &Connection) -> Result<()> {
              embedder TEXT NOT NULL,
              vector   BLOB NOT NULL,
              PRIMARY KEY(hash, embedder)
-         );",
+         );
+         CREATE TRIGGER IF NOT EXISTS knowledge_delete_embeddings
+         AFTER DELETE ON knowledge
+         BEGIN
+             DELETE FROM embeddings WHERE knowledge_id = OLD.id;
+         END;",
     )?;
     // FTS5 (contenu externe = table knowledge).
     c.execute_batch(
@@ -1228,14 +1233,101 @@ async fn embed_chunks(chunks: &[String]) -> Vec<EmbedResult> {
     results.into_iter().flat_map(|(_, v)| v).collect()
 }
 
-/// Calcule et insère une vague de chunks, puis la vide.
+/// Résout les embeddings d'un lot de textes via le cache, puis le provider
+/// pour les seuls manquants. Retourne un résultat par texte (ordre conservé).
+async fn embeddings_with_cache(
+    c: &mut Connection,
+    texts: &[String],
+    embedder: &str,
+) -> Vec<Option<EmbedResult>> {
+    let mut out: Vec<Option<EmbedResult>> = vec![None; texts.len()];
+    let mut misses: Vec<(usize, String, String)> = Vec::new();
+    for (idx, text) in texts.iter().enumerate() {
+        let hash = chunk_hash(text);
+        if let Some(vector) = embedding_cache_get(c, &hash, embedder) {
+            out[idx] = Some(Ok(vector));
+        } else {
+            misses.push((idx, hash, text.clone()));
+        }
+    }
+    if !misses.is_empty() {
+        let miss_texts: Vec<String> = misses.iter().map(|(_, _, text)| text.clone()).collect();
+        let results = embed_chunks(&miss_texts).await;
+        for ((idx, hash, _), result) in misses.into_iter().zip(results) {
+            if let Ok(vector) = &result {
+                embedding_cache_put(c, &hash, embedder, vector);
+            }
+            out[idx] = Some(result);
+        }
+    }
+    out
+}
+
+/// Réessaie les embeddings qui ont échoué pendant une ingestion, par paquets
+/// bornés. `failed_ids` contient les ids des chunks déjà insérés sans vecteur.
+async fn repair_failed_embeddings(
+    c: &mut Connection,
+    failed_ids: &[i64],
+    embedder: &str,
+    report: &mut IngestReport,
+) -> Result<()> {
+    if failed_ids.is_empty() {
+        return Ok(());
+    }
+    let budget = ingest_chunk_budget();
+    let mut still_failed = 0usize;
+    for batch in failed_ids.chunks(budget) {
+        let mut ids = Vec::with_capacity(batch.len());
+        let mut texts = Vec::with_capacity(batch.len());
+        for id in batch {
+            if let Ok(text) = c.query_row(
+                "SELECT contenu FROM knowledge WHERE id = ?1",
+                params![id],
+                |r| r.get::<_, String>(0),
+            ) {
+                ids.push(*id);
+                texts.push(text);
+            }
+        }
+        let vectors = embeddings_with_cache(c, &texts, embedder).await;
+        for (id, result) in ids.iter().zip(vectors) {
+            match result {
+                Some(Ok(vector)) => {
+                    c.execute(
+                        "INSERT OR REPLACE INTO embeddings(knowledge_id, embedder, vector) VALUES (?1, ?2, ?3)",
+                        params![id, embedder, f32_to_blob(&vector)],
+                    )?;
+                    report.embedded += 1;
+                }
+                Some(Err(e)) => {
+                    still_failed += 1;
+                    if report.first_error.is_none() {
+                        report.first_error = Some(e);
+                    }
+                }
+                None => {
+                    still_failed += 1;
+                }
+            }
+        }
+        c.execute_batch("COMMIT")?;
+        c.execute_batch("BEGIN")?;
+    }
+    report.embed_failed = still_failed;
+    if still_failed == 0 {
+        report.first_error = None;
+    }
+    Ok(())
+}
 ///
 /// La vague est le seul gros objet en mémoire : elle est plafonnée par
 /// `ZER0_INGEST_CHUNKS`. Les écritures SQLite restent sur la tâche courante.
+#[allow(clippy::too_many_arguments)]
 async fn flush_wave(
     c: &mut Connection,
     wave: &mut Vec<WaveChunk>,
     embedder: &Option<String>,
+    failed_ids: &mut Vec<i64>,
     report: &mut IngestReport,
     progress: &(dyn Fn(IngestProgress) + Sync),
     total: usize,
@@ -1244,28 +1336,12 @@ async fn flush_wave(
     if wave.is_empty() {
         return Ok(());
     }
-    let mut vectors: Vec<Option<EmbedResult>> = vec![None; wave.len()];
-    if let Some(emb) = embedder {
-        let mut misses: Vec<(usize, String, String)> = Vec::new();
-        for (idx, item) in wave.iter().enumerate() {
-            let hash = chunk_hash(&item.text);
-            if let Some(vector) = embedding_cache_get(c, &hash, emb) {
-                vectors[idx] = Some(Ok(vector));
-            } else {
-                misses.push((idx, hash, item.text.clone()));
-            }
-        }
-        if !misses.is_empty() {
-            let texts: Vec<String> = misses.iter().map(|(_, _, text)| text.clone()).collect();
-            let results = embed_chunks(&texts).await;
-            for ((idx, hash, _), result) in misses.into_iter().zip(results) {
-                if let Ok(vector) = &result {
-                    embedding_cache_put(c, &hash, emb, vector);
-                }
-                vectors[idx] = Some(result);
-            }
-        }
-    }
+    let texts: Vec<String> = wave.iter().map(|w| w.text.clone()).collect();
+    let vectors: Vec<Option<EmbedResult>> = if let Some(emb) = embedder {
+        embeddings_with_cache(c, &texts, emb).await
+    } else {
+        vec![None; wave.len()]
+    };
     for (idx, item) in wave.iter().enumerate() {
         c.execute(
             "INSERT INTO knowledge(sujet, contenu, source) VALUES (?1, ?2, ?3)",
@@ -1290,12 +1366,14 @@ async fn flush_wave(
                 }
                 Some(Err(e)) => {
                     report.embed_failed += 1;
+                    failed_ids.push(id);
                     if report.first_error.is_none() {
                         report.first_error = Some(e.clone());
                     }
                 }
                 None => {
                     report.embed_failed += 1;
+                    failed_ids.push(id);
                     if report.first_error.is_none() {
                         report.first_error = Some("embedding manquant".into());
                     }
@@ -1351,6 +1429,7 @@ pub async fn ingest_dir_with(
     // en plusieurs vagues comme n'importe quel autre.
     let budget = ingest_chunk_budget();
     let mut wave: Vec<WaveChunk> = Vec::with_capacity(budget);
+    let mut failed_ids: Vec<i64> = Vec::new();
     for f in &files {
         let Ok(text) = std::fs::read_to_string(f) else {
             continue;
@@ -1385,6 +1464,7 @@ pub async fn ingest_dir_with(
                     &mut c,
                     &mut wave,
                     &embedder,
+                    &mut failed_ids,
                     &mut report,
                     progress,
                     total,
@@ -1398,12 +1478,24 @@ pub async fn ingest_dir_with(
         &mut c,
         &mut wave,
         &embedder,
+        &mut failed_ids,
         &mut report,
         progress,
         total,
         started,
     )
     .await?;
+    if let Some(emb) = &embedder {
+        if !failed_ids.is_empty()
+            && std::env::var("ZER0_EMBED_AUTO_REPAIR")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        {
+            // Une seule passe de rattrapage, par paquets bornés en mémoire.
+            repair_failed_embeddings(&mut c, &failed_ids, emb, &mut report).await?;
+        }
+    }
+    prune_orphans_on(&c)?;
     c.execute_batch("COMMIT")?;
     Ok(report)
 }
@@ -1467,6 +1559,7 @@ pub async fn add(source: &str, sujet: &str, text: &str, embed: bool) -> Result<(
                 )?;
             }
         }
+        prune_orphans_on(&c)?;
         c.execute_batch("COMMIT")?;
         Ok(())
     })
@@ -1490,6 +1583,10 @@ pub fn rebuild_fts() -> Result<()> {
 /// Retourne le nombre de lignes supprimées.
 pub fn prune_orphan_vectors() -> Result<usize> {
     let c = open()?;
+    prune_orphans_on(&c)
+}
+
+fn prune_orphans_on(c: &Connection) -> Result<usize> {
     let n = c.execute(
         "DELETE FROM embeddings WHERE knowledge_id NOT IN (SELECT id FROM knowledge)",
         [],
@@ -1689,6 +1786,24 @@ mod tests {
         );
         // Un autre embedder ne doit pas réutiliser ce vecteur.
         assert!(embedding_cache_get(&c, &hash, "autre/modele").is_none());
+    }
+
+    #[test]
+    fn deleting_knowledge_cascades_embeddings() {
+        let c = mem_db();
+        add(&c, "sujet", "contenu", "source");
+        let id = c.last_insert_rowid();
+        c.execute(
+            "INSERT INTO embeddings(knowledge_id, embedder, vector) VALUES (?1, 'e', ?2)",
+            params![id, f32_to_blob(&[1.0])],
+        )
+        .unwrap();
+        c.execute("DELETE FROM knowledge WHERE source = 'source'", [])
+            .unwrap();
+        let vectors: i64 = c
+            .query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(vectors, 0);
     }
 
     #[test]
