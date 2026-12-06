@@ -11,9 +11,18 @@
   early-out pour l'indexation de l'historique de compaction.
 - **feat(http)** : retry/backoff des embeddings (408/429/5xx/timeouts,
   `Retry-After` honoré, pas de retry sur 400/401/403).
-- **fix(tui)** : modal `/yolo`, saisie Windows, QuickEdit, rendu streamé borné.
+- **feat(embed)** : découverte automatique de `llama-server` (WinGet, Scoop,
+  Chocolatey, Homebrew, `/usr/local/bin`…), `warm_start` actif par défaut,
+  veille après 5 min sans chat, garde-fou RAM dynamique, relance manuelle
+  `/embeddings start` (alias `/embed`) sur Linux ou machine à faible RAM.
+- **perf(embed)** : probe courte + cache négatif (1,2 s → ~0,3 s quand
+  l'embedder est absent) et cache LRU des embeddings de requête (128 entrées,
+  hit ~0,37 ms contre ~47 ms).
+- **feat(cli)** : `--max-tokens` par défaut **16 384** (modèles `:free` : 2 048).
+- **fix(tui)** : modal `/yolo`, saisie Windows, QuickEdit, rendu streamé complet
+  (jusqu'à 1,2 Mo) sans masquer le début de la réponse.
 - **docs** : compatibility forward-only du schéma v2 signalée dans le README.
-- 471 tests lib + intégration au vert ; clippy `-D warnings` propre.
+- 486 tests lib + intégration au vert ; clippy `-D warnings` propre.
 
 ## v0.8.0 — Email configurable depuis la TUI (2026-11-20)
 

@@ -233,7 +233,7 @@ spécifiques :
 | GPU local | `ZER0_GPU_LAYERS=auto` interroge `llama-server --list-devices` (CUDA/Vulkan/ROCm) | Metal par défaut (`-ngl 999`) |
 | Garde-fou thermique | inactif (pas de capteurs portables) | inactif |
 | OCR (`read_image`) | langues via `tesseract --list-langs` | idem (Homebrew) |
-| Serveur local | `llama-server.exe` dans le `PATH` ou `ZER0_LLAMA_SERVER` | idem |
+| Serveur local | `llama-server.exe` : WinGet, Scoop, Chocolatey, `Program Files`, dossier de zer0, `PATH` ou `ZER0_LLAMA_SERVER` | Homebrew, `/usr/local/bin`, `~/.local/bin`, `PATH` ou `ZER0_LLAMA_SERVER` |
 | Config / clés | `%APPDATA%\zer0\` | `~/Library/Application Support/zer0/` |
 | Passerelle | `zer0-gw.exe` (fourni dans le `.zip`) | `zer0-gw` (fourni dans le `.tar.gz`) |
 
@@ -408,48 +408,101 @@ Réglages : tous les cœurs détectés (génération), moitié en préfill, cont
 
 ### Embedder local (mémoire sémantique hors ligne)
 
-La base de connaissance interroge un embedder OpenAI-compatible. Par défaut il
-est distant (une clé, du réseau, et une requête **par recherche**) ; l'option
-locale supprime les trois :
+L'embedder transforme un texte en vecteur. La base de connaissance utilise cet
+embedder. Vous pouvez utiliser un serveur distant ou un serveur local.
+
+Le serveur local est gratuit. Il fonctionne hors ligne. Il utilise
+`llama-server`.
+
+Installez le modèle une fois :
 
 ```bash
-zer0 kb embed fetch          # bge-m3 Q8_0 (~605 Mo), SHA256 vérifié
-zer0 kb embed status         # serveur, modèle, empreinte
-/embeddings set local-embed bge-m3-q8_0     # dans la TUI (ou `zer0 embeddings set …`)
+zer0 kb embed fetch
 ```
 
-- `llama-server --embeddings --pooling mean` est démarré **à la demande** sur
-  `127.0.0.1:8082`, 2 threads (`ZER0_EMBED_THREADS`), et arrêté par
-  `zer0 kb embed stop`.
-- `bge-m3` est **multilingue** : une question en français retrouve une fiche
-  d'API en anglais — ce qu'un embedder anglais ne sait pas faire.
-- Le GGUF vit hors du binaire (`<données>/models/`, ou `ZER0_EMBED_MODEL`) :
-  `zer0` ne grossit pas de 600 Mo.
-- Changer d'embedder **invalide les vecteurs existants** (ils sont rangés par
-  identifiant) : réindexer avec `zer0 kb ingest <dir> --embed`.
-- **Découverte automatique** de `llama-server` : `ZER0_LLAMA_SERVER`, puis à
-  côté du binaire zer0, **WinGet** (`ggml.llamacpp_*`), **Scoop**, Chocolatey,
-  `Program Files`, **Homebrew** (`/opt/homebrew/bin`), `/usr/local/bin`,
-  `~/.local/bin`, `~/.cargo/bin`, puis le `PATH`. Aucun `PATH` à éditer.
-- **Démarrage à la demande** : `warm_start` (**activé par défaut**) lance l'embedder
-  local en arrière-plan au démarrage de la TUI/mode `--once` ; `false` le coupe.
-  Il est ignoré si `llama-server` ou le GGUF manquent, ou si la RAM disponible
-  est sous `ZER0_EMBED_WARM_MIN_MB` (2560 Mio par défaut) — pensé pour les
-  machines 4 Go. Si un serveur **déjà lancé par zer0** tourne encore (marqueur
-  PID), il est adopté : veille et garde-fou s'appliquent. Un serveur lancé
-  manuellement n'est jamais adopté ni arrêté.
-- **Mode veille** : `idle_stop_minutes` (défaut 5, `0` désactive) arrête
-  l'embedder **lancé par zer0** après N minutes sans chat. Un serveur démarré
-  manuellement (`kb embed start`) n'est jamais arrêté.
-- **Relance** : sur **Linux** ou une machine à **faible RAM** (< 8 Gio), pas de
-  relance automatique après une veille/arrêt mémoire — un message clair propose
-  `/embeddings start` (alias `/embed start`). Ailleurs, la relance au message
-  suivant est automatique.
-- **Garde-fou mémoire dynamique** : si la RAM libre tombe sous
-  `ZER0_EMBED_MIN_AVAILABLE_MB` (1024 Mio par défaut) — compilation, autre
-  charge — zer0 interrompt le démarrage ou arrête son embedder. Il ne revient
-  qu'à un message suivant, et seulement si la RAM repasse au-dessus de
-  `ZER0_EMBED_WARM_MIN_MB` (2560 Mio).
+Le modèle `bge-m3` est multilingue. Il utilise 1024 dimensions. Le fichier GGUF
+reste hors du binaire. Il est stocké dans `<données>/models/`.
+
+Configurez l'embedder local :
+
+```bash
+/embeddings set local-embed bge-m3-q8_0
+```
+
+#### Découverte de llama-server
+
+zer0 trouve `llama-server` automatiquement. zer0 cherche dans cet ordre :
+
+1. La variable `ZER0_LLAMA_SERVER`.
+2. Le dossier du binaire zer0.
+3. WinGet, Scoop, Chocolatey et `Program Files` (Windows).
+4. Homebrew, `/usr/local/bin`, `~/.local/bin` et `~/.cargo/bin` (Linux, macOS).
+5. La variable `PATH`.
+
+Vous ne modifiez pas `PATH`.
+
+#### Démarrage et veille
+
+`warm_start` est actif par défaut. zer0 démarre l'embedder en arrière-plan au
+lancement. Pour désactiver le démarrage automatique, mettez
+`warm_start = false`.
+
+zer0 ne démarre pas l'embedder dans ces cas :
+
+- `llama-server` est absent.
+- Le fichier GGUF est absent.
+- La RAM libre est inférieure à `ZER0_EMBED_WARM_MIN_MB` (2560 Mio par défaut).
+
+`idle_stop_minutes` vaut 5 minutes par défaut. zer0 arrête son embedder après
+cette durée sans chat. Mettez `0` pour désactiver la veille.
+
+zer0 arrête seulement un serveur qu'il a démarré. zer0 ne touche jamais un
+serveur manuel.
+
+#### Relance
+
+Sur Linux ou sur une machine avec moins de 8 Gio de RAM, zer0 ne relance pas
+automatiquement l'embedder. zer0 affiche un message. Utilisez :
+
+```bash
+/embeddings start
+```
+
+L'alias `/embed start` est aussi disponible.
+
+Sur les autres machines, zer0 relance l'embedder au message suivant.
+
+#### Garde-fou mémoire
+
+zer0 surveille la RAM libre toutes les 10 secondes. Si la RAM libre est
+inférieure à `ZER0_EMBED_MIN_AVAILABLE_MB` (1024 Mio par défaut), zer0 arrête
+son embedder. zer0 annule aussi un démarrage en cours. Cette protection est
+utile pendant une compilation.
+
+#### Commandes
+
+| Commande | Action |
+|---|---|
+| `/embeddings start` | Démarre l'embedder. |
+| `/embeddings stop` | Arrête l'embedder de zer0. |
+| `/embeddings status` | Affiche l'état. |
+| `/embeddings set <provider> <model>` | Configure l'embedder. |
+| `/embeddings unset` | Supprime la configuration. |
+
+Les alias `/embed start`, `/embed stop` et `/embed status` sont disponibles.
+
+#### Cache
+
+zer0 garde les vecteurs de requête en mémoire. Le cache contient 128 entrées.
+Une requête répétée ne rappelle pas l'embedder.
+
+#### Changement d'embedder
+
+Un changement d'embedder invalide les vecteurs existants. Réindexez la base :
+
+```bash
+zer0 kb ingest <dir> --embed
+```
 
 ### Compatibilité de la base (schéma v2)
 
@@ -660,11 +713,23 @@ contraintes : [docs/IMPROVEMENTS.md](docs/IMPROVEMENTS.md).
 **TUI** (extrait) : `/help` `/think` `/provider` `/model` `/models` `/quota` `/vote` `/ctx` `/free` `/select` `/route` `/telegram` `/tg`
 `/role` `/project` `/memory` `/recall` `/compact` `/task` `/work` `/ask` `/review` `/search`
 `/stop` `/context` `/whoami` `/vault` `/pdf` `/jev` `/kb` `/new` `/history` `/radio` `/bintime` `/0do`
-`/pong` `/panel` `/clear` `/quit` `/img` `/theme` `/update` `/embeddings`.
+`/pong` `/panel` `/clear` `/quit` `/img` `/theme` `/update` `/embeddings` (`/embed`).
+`/embeddings start` démarre l'embedder. `/embeddings stop` arrête l'embedder de zer0.
 
 **CLI** : `zer0 provider|models|model|select|route|role|project|memory|embeddings|task|search|whoami|vault|pdf|jev|bintime|pong|kb|update|quota|vote|0box` — alias débat : `zer0box "<sujet>"` (binaire-lien ou `scripts/zer0box.cmd` depuis les sources).
 
 Détails : `zer0 --help`, ou [`docs/COMMANDS.md`](./docs/COMMANDS.md).
+
+### Limite de sortie du modèle
+
+La limite par défaut est **16 384 tokens**. Modifiez-la avec `--max-tokens` :
+
+```bash
+zer0-fast --max-tokens 16384
+```
+
+Les modèles `:free` sont plafonnés à **2 048 tokens**. La limite du provider peut
+être plus basse. Le contexte du modèle est géré séparément (`/ctx`).
 
 ---
 
