@@ -80,6 +80,9 @@ pub struct App {
     pub should_quit: bool,
     pub streaming: bool,
     pub streaming_text: String,
+    /// Caractères déjà reçus dans `streaming_text`. Évite un
+    /// `chars().count()` O(n) à chaque token streamé.
+    pub streaming_chars: usize,
     pub reasoning_text: String,
     /// Animates the banner (rainbow phase).
     pub anim_phase: u16,
@@ -151,6 +154,9 @@ pub struct App {
     pub chat_cache: std::collections::HashMap<(usize, u16, u64), Vec<Line<'static>>>,
     /// Nombre de messages au moment où le cache a été vidé pour la dernière fois.
     pub chat_cache_len: usize,
+    /// Empreintes des messages : (hash, longueur du contenu, déplié).
+    /// Évite de re-hacher tout l'historique à chaque frame.
+    pub fingerprints: Vec<Option<(u64, usize, bool)>>,
     /// Cache du compteur de caractères de l'historique (`estimate_tokens`).
     /// Clé : (nombre de messages, history_epoch, longueur du dernier message).
     pub tokens_cache: std::cell::Cell<Option<(usize, u64, usize, usize)>>,
@@ -185,8 +191,6 @@ pub struct App {
     pub session_writer: Option<crate::session::TranscriptWriter>,
     /// Métadonnées de la session courante.
     pub session_meta: Option<crate::session::SessionMeta>,
-    /// Tampon du texte assistant en cours de streaming (pour Message).
-    pub session_assistant_buf: String,
     /// Id du dernier tool call proposé (pour le Finished).
     pub session_last_tool_id: String,
     /// Verrou exclusif de la session courante (brief §9).
@@ -394,6 +398,7 @@ pub async fn run(
         should_quit: false,
         streaming: false,
         streaming_text: String::new(),
+        streaming_chars: 0,
         reasoning_text: String::new(),
         anim_phase: 0,
         scroll: 0,
@@ -433,6 +438,7 @@ pub async fn run(
         block_ranges: Vec::new(),
         chat_cache: std::collections::HashMap::new(),
         chat_cache_len: 0,
+        fingerprints: Vec::new(),
         tokens_cache: std::cell::Cell::new(None),
         mode: crate::fun::Mode::Chat,
         radio: crate::fun::radio::Radio::new(),
@@ -452,7 +458,6 @@ pub async fn run(
         confirm_mode: false,
         session_writer: None,
         session_meta: None,
-        session_assistant_buf: String::new(),
         session_last_tool_id: String::new(),
         session_lock: None,
         resume_notice: None,
@@ -865,6 +870,7 @@ async fn event_loop(
                             &tasks,
                             Some((app.anim_phase / 6) as usize),
                         ));
+                        invalidate_fingerprint(app, idx);
                     } else {
                         app.task_view = None;
                     }
@@ -1005,6 +1011,7 @@ fn start_turn(app: &mut App, text: String, ui_tx: &UnboundedSender<UiEvent>) {
     app.display_mark = app.messages.len();
     app.streaming = true;
     app.streaming_text.clear();
+    app.streaming_chars = 0;
     app.reasoning_text.clear();
     app.auto_scroll = true;
     app.turn_input_tokens = estimate_tokens(app) as u64;
@@ -1275,6 +1282,7 @@ fn handle_command(app: &mut App, text: &str, ui_tx: &UnboundedSender<UiEvent>) {
             app.conversation.clear();
             app.display_mark = 0;
             app.streaming_text.clear();
+            app.streaming_chars = 0;
             reset_message_views(app);
             app.history_epoch = app.history_epoch.wrapping_add(1);
         }
@@ -1301,6 +1309,7 @@ fn handle_command(app: &mut App, text: &str, ui_tx: &UnboundedSender<UiEvent>) {
             app.messages.clear();
             app.display_mark = 0;
             app.streaming_text.clear();
+            app.streaming_chars = 0;
             reset_message_views(app);
             app.history_epoch = app.history_epoch.wrapping_add(1);
             let _ = crate::convo::clear();
@@ -3421,6 +3430,7 @@ pub fn cmd_0box(app: &mut App, args: &[&str], ui_tx: &UnboundedSender<UiEvent>) 
     crate::cancel::clear();
     app.streaming = true;
     app.streaming_text.clear();
+    app.streaming_chars = 0;
     app.auto_scroll = true;
 
     tokio::spawn(async move {
@@ -5430,12 +5440,10 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
             // Defensive cap; the client already bounds the stream.
             if app.streaming_text.len() < 1_200_000 {
                 app.streaming_text.push_str(&t);
-            }
-            if app.session_assistant_buf.len() < 1_200_000 {
-                app.session_assistant_buf.push_str(&t);
+                app.streaming_chars += t.chars().count();
             }
             if let Some((prompt_price, completion_price)) = app.model_pricing {
-                let output_tokens = (app.streaming_text.chars().count() / 4) as f64;
+                let output_tokens = (app.streaming_chars / 4) as f64;
                 app.live_turn_cost =
                     app.turn_input_tokens as f64 * prompt_price + output_tokens * completion_price;
             }
@@ -5546,7 +5554,7 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
         UiEvent::ModelPricing { prompt, completion } => {
             app.model_pricing = Some((prompt, completion));
             if app.streaming {
-                let output_tokens = (app.streaming_text.chars().count() / 4) as f64;
+                let output_tokens = (app.streaming_chars / 4) as f64;
                 app.live_turn_cost =
                     app.turn_input_tokens as f64 * prompt + output_tokens * completion;
             }
@@ -5574,16 +5582,17 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
         UiEvent::ToolResult(r) => {
             let first = r.lines().next().unwrap_or("").to_string();
             // Passe la dernière carte « ◐ en cours » à « ● terminé ».
-            if let Some(m) = app.messages.iter_mut().rev().find(|m| {
+            if let Some(idx) = app.messages.iter().rposition(|m| {
                 m.role == "notice"
                     && m.content
                         .as_deref()
                         .map(|c| c.contains("◐ en cours"))
                         .unwrap_or(false)
             }) {
-                if let Some(c) = m.content.as_mut() {
+                if let Some(c) = app.messages[idx].content.as_mut() {
                     *c = c.replace("◐ en cours", "● terminé");
                 }
+                invalidate_fingerprint(app, idx);
             }
             app.messages
                 .push(ChatMessage::notice(format!("● → {first}")));
@@ -5605,8 +5614,9 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
         }
         UiEvent::TurnComplete(full) => {
             crate::sound::event(crate::sound::Event::Done);
-            // Persiste la réponse assistant (tampon de streaming) puis vide.
-            let assistant_text = std::mem::take(&mut app.session_assistant_buf);
+            // Persiste la réponse assistant. Le tampon d'affichage est le seul
+            // tampon du tour : on le transfère au lieu d'en maintenir un second.
+            let assistant_text = std::mem::take(&mut app.streaming_text);
             persist_message(app, "assistant", &assistant_text);
             let base = app.conversation.len();
             let compacted_during_turn = app.history_epoch != app.turn_epoch;
@@ -5619,6 +5629,9 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
             }
             app.conversation = full;
             app.turn_epoch = app.history_epoch;
+            // Les messages affichés viennent d'être remplacés : les empreintes
+            // indexées par position ne sont plus fiables.
+            app.fingerprints.clear();
             // Log d'usage : réel si le provider l'a fourni (UiEvent::Usage),
             // sinon estimation (fallback) — une seule fois par tour.
             if !app.usage_logged_turn {
@@ -5648,6 +5661,7 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
             }
             app.streaming = false;
             app.streaming_text.clear();
+            app.streaming_chars = 0;
             app.reasoning_text.clear();
             if app.zc.on {
                 app.zc.state = crate::zerochan::State::Idle;
@@ -5680,6 +5694,7 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
                 .push(ChatMessage::notice(format!("⚠ erreur: {e}")));
             app.streaming = false;
             app.streaming_text.clear();
+            app.streaming_chars = 0;
             app.reasoning_text.clear();
         }
         UiEvent::Info(t) => app.messages.push(ChatMessage::notice(t)),
@@ -5701,6 +5716,7 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
             // (`/stop` répondait « Rien à interrompre. ») et le restait après.
             app.streaming = false;
             app.streaming_text.clear();
+            app.streaming_chars = 0;
             if cancelled {
                 crate::sound::event(crate::sound::Event::Error);
             }
@@ -5931,7 +5947,7 @@ fn draw(f: &mut Frame, app: &mut App) {
                     } else {
                         "~$--".to_string()
                     };
-                    let live_tokens = estimate_tokens(app) + app.streaming_text.chars().count() / 4;
+                    let live_tokens = estimate_tokens(app) + app.streaming_chars / 4;
                     let side_info = sidebar::SidebarInfo {
                         provider,
                         provider_usage: format!("{live_tokens} tok · {cost_label} session"),
@@ -6745,6 +6761,11 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) {
         app.chat_cache.clear();
         app.chat_cache_len = app.messages.len();
     }
+    // Les empreintes sont indexées par position : un changement de longueur
+    // invalide tout le vecteur (les indices peuvent être réutilisés).
+    if app.fingerprints.len() != app.messages.len() {
+        app.fingerprints.clear();
+    }
 
     app.block_ranges.clear();
     {
@@ -6755,11 +6776,12 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) {
             chat_cache,
             block_ranges,
             card_by_msg,
+            fingerprints,
             ..
         } = app;
         for (mi, m) in messages.iter().enumerate() {
             let text = m.content.clone().unwrap_or_default();
-            let key = (mi, width, fingerprint(m));
+            let key = (mi, width, fingerprint_cached(fingerprints, mi, m));
             let start = lines.len();
 
             // Carte colorée de tool call : on rend le corps wrappé coloré
@@ -6867,6 +6889,35 @@ fn fingerprint(m: &ChatMessage) -> u64 {
         }
     }
     h
+}
+
+/// Empreinte d'un message, calculée une seule fois tant que le contenu et
+/// l'état déplié ne changent pas.
+fn fingerprint_cached(
+    cache: &mut Vec<Option<(u64, usize, bool)>>,
+    idx: usize,
+    m: &ChatMessage,
+) -> u64 {
+    let len = m.content.as_ref().map_or(0, |c| c.len());
+    if idx >= cache.len() {
+        cache.resize(idx + 1, None);
+    }
+    if let Some((hash, cached_len, cached_expanded)) = cache[idx] {
+        if cached_len == len && cached_expanded == m.expanded {
+            return hash;
+        }
+    }
+    let hash = fingerprint(m);
+    cache[idx] = Some((hash, len, m.expanded));
+    hash
+}
+
+/// Invalide l'empreinte d'un message modifié en place **à longueur constante**
+/// (animation des tâches, passage « en cours » → « terminé »).
+fn invalidate_fingerprint(app: &mut App, idx: usize) {
+    if let Some(slot) = app.fingerprints.get_mut(idx) {
+        *slot = None;
+    }
 }
 
 /// Index du message dépliable dont le bloc occupe `line` dans le fil.
@@ -7813,6 +7864,7 @@ fn draw_footer_legacy(f: &mut Frame, area: Rect, app: &mut App) {
 fn reset_message_views(app: &mut App) {
     app.chat_cache.clear();
     app.chat_cache_len = usize::MAX;
+    app.fingerprints.clear();
     app.card_by_msg.clear();
     app.block_ranges.clear();
 }
@@ -7984,6 +8036,7 @@ mod tests {
             should_quit: false,
             streaming: false,
             streaming_text: String::new(),
+            streaming_chars: 0,
             reasoning_text: String::new(),
             anim_phase: 0,
             scroll: 0,
@@ -8026,6 +8079,7 @@ mod tests {
             block_ranges: vec![],
             chat_cache: std::collections::HashMap::new(),
             chat_cache_len: 0,
+            fingerprints: Vec::new(),
             mode: crate::fun::Mode::Chat,
             radio: crate::fun::radio::Radio::new(),
             bintime: crate::fun::bintime::BinTime::new(),
@@ -8068,7 +8122,6 @@ mod tests {
             confirm_mode: false,
             session_writer: None,
             session_meta: None,
-            session_assistant_buf: String::new(),
             session_last_tool_id: String::new(),
             session_lock: None,
             resume_notice: None,
@@ -8687,6 +8740,8 @@ mod tests {
         app.streaming = true;
 
         super::handle_ui(UiEvent::Token("abcd".into()), &mut app);
+        assert_eq!(app.streaming_chars, 4);
+        assert_eq!(app.streaming_text, "abcd");
         // 1 000 tokens d'entrée + 1 token de sortie estimé.
         assert!((app.live_turn_cost - 0.001002).abs() < 1e-9);
 
@@ -8702,6 +8757,51 @@ mod tests {
         assert!((app.session_cost - 0.0011).abs() < 1e-9);
         assert_eq!(app.live_turn_cost, 0.0);
         assert!(app.usage_logged_turn);
+    }
+
+    #[test]
+    fn streaming_chars_matches_unicode_text() {
+        let mut app = test_app();
+        app.model_pricing = Some((0.0, 0.0));
+        for part in ["aé", "🦀", "xyz"] {
+            super::handle_ui(UiEvent::Token(part.into()), &mut app);
+        }
+        assert_eq!(app.streaming_chars, app.streaming_text.chars().count());
+        assert_eq!(app.streaming_chars, 6);
+    }
+
+    #[test]
+    fn error_clears_streaming_text_and_counter() {
+        let mut app = test_app();
+        app.model_pricing = Some((0.0, 0.0));
+        super::handle_ui(UiEvent::Token("abc".into()), &mut app);
+        assert_eq!(app.streaming_chars, 3);
+        super::handle_ui(UiEvent::Error("boom".into()), &mut app);
+        assert!(app.streaming_text.is_empty());
+        assert_eq!(app.streaming_chars, 0);
+    }
+
+    #[test]
+    fn fingerprint_cache_tracks_expanded_and_needs_invalidation_on_same_len() {
+        let mut cache = Vec::new();
+        let m = ChatMessage::user("abcd");
+        let h1 = super::fingerprint_cached(&mut cache, 0, &m);
+        assert_eq!(h1, super::fingerprint_cached(&mut cache, 0, &m));
+
+        let mut expanded = m.clone();
+        expanded.expanded = true;
+        let h2 = super::fingerprint_cached(&mut cache, 0, &expanded);
+        assert_ne!(h1, h2);
+
+        // Même longueur, contenu différent : sans invalidation explicite, le
+        // cache ne peut pas le détecter (même état `expanded`).
+        let mut same_len = ChatMessage::user("abce");
+        same_len.expanded = true;
+        let h3 = super::fingerprint_cached(&mut cache, 0, &same_len);
+        assert_eq!(h3, h2);
+        cache[0] = None;
+        let h4 = super::fingerprint_cached(&mut cache, 0, &same_len);
+        assert_ne!(h3, h4);
     }
 
     #[test]
