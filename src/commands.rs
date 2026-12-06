@@ -1359,13 +1359,21 @@ pub fn memory_list(limit: usize) -> Vec<String> {
         out.push("  (vide)".to_string());
     }
     for e in entries.iter().rev().take(n) {
+        // N'alloue le texte aplati que s'il contient vraiment un saut de ligne.
+        let flattened;
+        let text = if e.text.contains('\n') {
+            flattened = e.text.replace('\n', " ");
+            flattened.as_str()
+        } else {
+            e.text.as_str()
+        };
         out.push(format!(
             "  {} [{}]{}{} {}",
             e.id,
             e.trust,
             if e.trigger.is_some() { " testable" } else { "" },
             if e.vector.is_some() { " emb" } else { "" },
-            e.text.replace('\n', " ")
+            text
         ));
     }
     out.push(format!(
@@ -1380,8 +1388,18 @@ pub fn memory_list(limit: usize) -> Vec<String> {
 
 pub fn memory_stats() -> Vec<String> {
     let entries = crate::memory::cached_entries();
-    let probeable = entries.iter().filter(|e| e.trigger.is_some()).count();
-    let embedded = entries.iter().filter(|e| e.vector.is_some()).count();
+    // Une seule passe : l'ancienne version parcourait toutes les entrées deux
+    // fois (testables, puis embarquées).
+    let mut probeable = 0usize;
+    let mut embedded = 0usize;
+    for e in entries.iter() {
+        if e.trigger.is_some() {
+            probeable += 1;
+        }
+        if e.vector.is_some() {
+            embedded += 1;
+        }
+    }
     vec![
         format!("Store      : {}", crate::memory::store_path().display()),
         format!("Entrées    : {}", entries.len()),
