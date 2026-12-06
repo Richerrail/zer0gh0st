@@ -39,6 +39,24 @@ pub struct FileExplorer {
     status: Option<(String, Instant, bool)>,
 }
 
+/// Tri de l'explorateur, avec la clé minuscule **précalculée**.
+///
+/// L'ancien comparateur appelait `name.to_lowercase()` deux fois par
+/// comparaison, soit O(n log n) allocations. Ici : une seule par entrée.
+fn sort_entries(entries: Vec<Entry>) -> Vec<Entry> {
+    let mut keyed: Vec<(String, Entry)> = entries
+        .into_iter()
+        .map(|e| (e.name.to_lowercase(), e))
+        .collect();
+    keyed.sort_by(|a, b| {
+        b.1.up
+            .cmp(&a.1.up)
+            .then_with(|| b.1.is_dir.cmp(&a.1.is_dir))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    keyed.into_iter().map(|(_, e)| e).collect()
+}
+
 impl FileExplorer {
     /// Ouvre un dossier, ou le dossier parent d'un fichier (et le sélectionne).
     pub fn open(arg: &str) -> Self {
@@ -107,12 +125,7 @@ impl FileExplorer {
                 });
             }
         }
-        out.sort_by(|a, b| {
-            b.up.cmp(&a.up)
-                .then_with(|| b.is_dir.cmp(&a.is_dir))
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
-        self.entries = out;
+        self.entries = sort_entries(out);
         self.sel = self.sel.min(self.entries.len().saturating_sub(1));
         self.clamp_scroll();
     }
@@ -559,5 +572,20 @@ mod width_tests {
                 fe.scroll + fe.rows
             );
         }
+    }
+
+    #[test]
+    fn sort_is_case_insensitive_dirs_first() {
+        let mut up = entry("..", true);
+        up.up = true;
+        let v = vec![
+            entry("zeta", false),
+            entry("Alpha", false),
+            entry("beta", true),
+            up,
+        ];
+        let sorted = sort_entries(v);
+        let names: Vec<&str> = sorted.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["..", "beta", "Alpha", "zeta"]);
     }
 }
