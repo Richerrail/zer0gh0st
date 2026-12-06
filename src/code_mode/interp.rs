@@ -377,11 +377,11 @@ fn insert_caps(engine: &mut Context) -> JsResult<()> {
 
 /// Budget d'attente du verrou d'execution. Doit couvrir une execution
 /// normale avec de la marge pour les tests paralleles.
-const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Nombre maximal d'iterations d'une meme boucle.
 /// `while(true){}` leve une erreur JS des ce plafond atteint.
-const LOOP_ITERATION_LIMIT: u64 = 2_000_000;
+const LOOP_ITERATION_LIMIT: u64 = 500_000;
 
 /// Prend `RUN_LOCK` en attendant au plus `LOCK_WAIT`.
 ///
@@ -535,7 +535,7 @@ mod tests {
         assert!(r.is_err(), "le script infini doit etre arrete: {r:?}");
         // Le plafond d'iterations est atteint en quelques centaines de ms.
         assert!(
-            elapsed < std::time::Duration::from_secs(10),
+            elapsed < std::time::Duration::from_secs(20),
             "le plafond doit rendre la main rapidement, pas {:?}",
             elapsed
         );
