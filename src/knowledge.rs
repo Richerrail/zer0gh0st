@@ -1095,9 +1095,6 @@ fn count_chunks(files: &[PathBuf]) -> usize {
 /// déjà commités au lieu de perdre toute l'ingestion (constaté : 40 min de
 /// calcul perdues d'un coup).
 const COMMIT_EVERY: usize = 25;
-/// Nombre de fichiers traités ensemble pour mutualiser les lots d'embeddings
-/// entre petits fichiers (borne la mémoire du lot).
-const FILE_WINDOW: usize = 32;
 
 pub async fn ingest_dir(dir: &Path, embed: bool) -> Result<IngestReport> {
     ingest_dir_with(dir, embed, &|_| {}).await
@@ -1123,6 +1120,19 @@ fn embed_batch_size() -> usize {
 
 /// Résultat d'embedding d'un chunk (vecteur ou message d'échec).
 type EmbedResult = std::result::Result<Vec<f32>, String>;
+
+/// Budget de chunks par vague : borne la mémoire indépendamment du nombre de
+/// fichiers et de leur taille. `ZER0_INGEST_CHUNKS=64` réduit encore le pic.
+fn ingest_chunk_budget() -> usize {
+    crate::util::env_u64("ZER0_INGEST_CHUNKS", 256, 16).clamp(16, 2048) as usize
+}
+
+/// Un chunk en attente d'embedding/insertion.
+struct WaveChunk {
+    source: String,
+    sujet: String,
+    text: String,
+}
 
 /// Calcule les embeddings d'un fichier en concurrence bornée, puis les rend
 /// dans l'ordre des chunks (l'insertion SQLite reste déterministe).
@@ -1174,6 +1184,75 @@ async fn embed_chunks(chunks: &[String]) -> Vec<EmbedResult> {
     results.into_iter().flat_map(|(_, v)| v).collect()
 }
 
+/// Calcule et insère une vague de chunks, puis la vide.
+///
+/// La vague est le seul gros objet en mémoire : elle est plafonnée par
+/// `ZER0_INGEST_CHUNKS`. Les écritures SQLite restent sur la tâche courante.
+async fn flush_wave(
+    c: &mut Connection,
+    wave: &mut Vec<WaveChunk>,
+    embedder: &Option<String>,
+    report: &mut IngestReport,
+    progress: &(dyn Fn(IngestProgress) + Sync),
+    total: usize,
+    started: std::time::Instant,
+) -> Result<()> {
+    if wave.is_empty() {
+        return Ok(());
+    }
+    let texts: Vec<String> = wave.iter().map(|w| w.text.clone()).collect();
+    let embeddings = if embedder.is_some() {
+        embed_chunks(&texts).await
+    } else {
+        Vec::new()
+    };
+    for (idx, item) in wave.iter().enumerate() {
+        c.execute(
+            "INSERT INTO knowledge(sujet, contenu, source) VALUES (?1, ?2, ?3)",
+            params![&item.sujet, &item.text, &item.source],
+        )?;
+        let id = c.last_insert_rowid();
+        c.execute(
+            "INSERT INTO knowledge_fts(rowid, sujet, contenu) VALUES (?1, ?2, ?3)",
+            params![id, &item.sujet, &item.text],
+        )?;
+        if let Some(emb) = embedder {
+            // Ne JAMAIS avaler l'erreur : un chunk sans vecteur doit être
+            // compté et signalé (constat : 249 chunks, 32 vecteurs, succès
+            // affiché). Le chunk reste indexé en FTS5, ce n'est pas fatal.
+            match &embeddings[idx] {
+                Ok(v) => {
+                    c.execute(
+                        "INSERT OR REPLACE INTO embeddings(knowledge_id, embedder, vector) VALUES (?1, ?2, ?3)",
+                        params![id, emb, f32_to_blob(v)],
+                    )?;
+                    report.embedded += 1;
+                }
+                Err(e) => {
+                    report.embed_failed += 1;
+                    if report.first_error.is_none() {
+                        report.first_error = Some(e.clone());
+                    }
+                }
+            }
+        }
+        report.chunks += 1;
+        if report.chunks.is_multiple_of(COMMIT_EVERY) {
+            c.execute_batch("COMMIT")?;
+            c.execute_batch("BEGIN")?;
+        }
+        // Un rapport **par chunk** : c'est l'appelant qui décide du rythme
+        // d'affichage (1 s en TTY, 5 % en pipe, 20 % dans la TUI).
+        progress(IngestProgress {
+            done: report.chunks,
+            total,
+            elapsed: started.elapsed(),
+        });
+    }
+    wave.clear();
+    Ok(())
+}
+
 /// Comme `ingest_dir`, en publiant l'avancement (`progress`) au fil de l'eau.
 pub async fn ingest_dir_with(
     dir: &Path,
@@ -1190,7 +1269,7 @@ pub async fn ingest_dir_with(
     let total = count_chunks(&files);
     let started = std::time::Instant::now();
 
-    let c = open()?;
+    let mut c = open()?;
     // Transaction par paquets de `COMMIT_EVERY` chunks : un fsync par chunk
     // serait très lent, une transaction unique perdrait tout en cas d'arrêt.
     c.execute_batch("BEGIN")?;
@@ -1201,117 +1280,64 @@ pub async fn ingest_dir_with(
     };
     let mut report = IngestReport::default();
 
-    // Traite les fichiers par fenêtres : les chunks de plusieurs fichiers sont
-    // envoyés ensemble au provider. Sans cela, un corpus de petits fichiers
-    // (1 chunk/fichier) ne pouvait jamais utiliser la concurrence.
-    for window in files.chunks(FILE_WINDOW) {
-        struct Plan {
-            source: String,
-            sujet: String,
-            chunks: Vec<String>,
-        }
-        let mut plans: Vec<Plan> = Vec::new();
-        for f in window {
-            let Ok(text) = std::fs::read_to_string(f) else {
-                continue;
-            };
-            let source = canonical_source(&f.to_string_lossy());
-            // remplace les entrées précédentes de ce fichier (toute forme de chemin)
-            c.execute("DELETE FROM knowledge WHERE source = ?1", params![source])?;
-            // … y compris les anciennes formes non canoniques du même fichier
-            for old in legacy_source_forms(&source) {
-                if old != source {
-                    c.execute("DELETE FROM knowledge WHERE source = ?1", params![old])?;
-                }
-            }
-
-            let sujet = f
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default();
-            report.files += 1;
-
-            let file_chunks: Vec<String> = chunks(&text, 1200)
-                .into_iter()
-                .filter(|ch| !ch.trim().is_empty())
-                .collect();
-            plans.push(Plan {
-                source,
-                sujet,
-                chunks: file_chunks,
-            });
-        }
-
-        let mut starts: Vec<usize> = Vec::with_capacity(plans.len());
-        let mut all_chunks: Vec<String> = Vec::new();
-        if embedder.is_some() {
-            for plan in &plans {
-                starts.push(all_chunks.len());
-                all_chunks.extend(plan.chunks.iter().cloned());
-            }
-        }
-        // Les embeddings (réseau) partent en lots concurrents sur toute la
-        // fenêtre ; les insertions SQLite restent sur la tâche courante.
-        let embeddings = if embedder.is_some() {
-            embed_chunks(&all_chunks).await
-        } else {
-            Vec::new()
+    // Découpage par **budget de chunks** : la mémoire est bornée par la vague,
+    // indépendamment du nombre/taille des fichiers. Un gros fichier est coupé
+    // en plusieurs vagues comme n'importe quel autre.
+    let budget = ingest_chunk_budget();
+    let mut wave: Vec<WaveChunk> = Vec::with_capacity(budget);
+    for f in &files {
+        let Ok(text) = std::fs::read_to_string(f) else {
+            continue;
         };
-        for (plan_idx, plan) in plans.into_iter().enumerate() {
-            let Plan {
-                source,
-                sujet,
-                chunks,
-            } = plan;
-            let start = starts.get(plan_idx).copied().unwrap_or(0);
-            for (chunk_idx, ch) in chunks.into_iter().enumerate() {
-                c.execute(
-                    "INSERT INTO knowledge(sujet, contenu, source) VALUES (?1, ?2, ?3)",
-                    params![sujet, ch, source],
-                )?;
-                let id = c.last_insert_rowid();
-                c.execute(
-                    "INSERT INTO knowledge_fts(rowid, sujet, contenu) VALUES (?1, ?2, ?3)",
-                    params![id, sujet, ch],
-                )?;
-                if let Some(emb) = &embedder {
-                    // Ne JAMAIS avaler l'erreur : un chunk sans vecteur doit être
-                    // compté et signalé (constat : 249 chunks, 32 vecteurs, succès
-                    // affiché). Le chunk reste indexé en FTS5, ce n'est pas fatal.
-                    let embedding_idx = start + chunk_idx;
-                    match &embeddings[embedding_idx] {
-                        Ok(v) => {
-                            c.execute(
-                                "INSERT OR REPLACE INTO embeddings(knowledge_id, embedder, vector) VALUES (?1, ?2, ?3)",
-                                params![id, emb, f32_to_blob(v)],
-                            )?;
-                            report.embedded += 1;
-                        }
-                        Err(e) => {
-                            report.embed_failed += 1;
-                            if report.first_error.is_none() {
-                                report.first_error = Some(e.clone());
-                            }
-                        }
-                    }
-                }
-                report.chunks += 1;
-                if report.chunks.is_multiple_of(COMMIT_EVERY) {
-                    c.execute_batch("COMMIT")?;
-                    c.execute_batch("BEGIN")?;
-                }
-                // Un rapport **par chunk** : c'est l'appelant qui décide du rythme
-                // d'affichage (1 s en TTY, 5 % en pipe, 20 % dans la TUI). Signaler
-                // seulement tous les 5 % laissait l'écran muet plusieurs minutes au
-                // démarrage (constaté : « il n'y a rien à afficher »).
-                progress(IngestProgress {
-                    done: report.chunks,
+        let source = canonical_source(&f.to_string_lossy());
+        // remplace les entrées précédentes de ce fichier (toute forme de chemin)
+        c.execute("DELETE FROM knowledge WHERE source = ?1", params![source])?;
+        // … y compris les anciennes formes non canoniques du même fichier
+        for old in legacy_source_forms(&source) {
+            if old != source {
+                c.execute("DELETE FROM knowledge WHERE source = ?1", params![old])?;
+            }
+        }
+
+        let sujet = f
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        report.files += 1;
+
+        for ch in chunks(&text, 1200) {
+            if ch.trim().is_empty() {
+                continue;
+            }
+            wave.push(WaveChunk {
+                source: source.clone(),
+                sujet: sujet.clone(),
+                text: ch,
+            });
+            if wave.len() >= budget {
+                flush_wave(
+                    &mut c,
+                    &mut wave,
+                    &embedder,
+                    &mut report,
+                    progress,
                     total,
-                    elapsed: started.elapsed(),
-                });
+                    started,
+                )
+                .await?;
             }
         }
     }
+    flush_wave(
+        &mut c,
+        &mut wave,
+        &embedder,
+        &mut report,
+        progress,
+        total,
+        started,
+    )
+    .await?;
     c.execute_batch("COMMIT")?;
     Ok(report)
 }
