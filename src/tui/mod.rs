@@ -4569,24 +4569,27 @@ fn cmd_select(problem: &str, ui_tx: &UnboundedSender<UiEvent>) {
 /// Liste les fichiers de conversation (active + archives), plus récents d'abord.
 fn scan_chats() -> Vec<std::path::PathBuf> {
     let dir = config::data_dir();
-    let mut files = Vec::new();
+    // On lit les métadonnées **une seule fois** par fichier et on trie sur la
+    // valeur déjà lue. Avant, le comparateur appelait `metadata()` deux fois
+    // par comparaison : ~25 000 `stat` et > 1 s pour 1 000 sessions.
+    let mut files: Vec<(std::path::PathBuf, Option<std::time::SystemTime>)> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.filter_map(Result::ok) {
-            let path = entry.path();
-            if path.is_file() {
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                if name.starts_with("conversation") && name.ends_with(".jsonl") {
-                    files.push(path);
-                }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("conversation") && name.ends_with(".jsonl") {
+                files.push((entry.path(), meta.modified().ok()));
             }
         }
     }
-    files.sort_by(|a, b| {
-        let ma = a.metadata().and_then(|m| m.modified()).ok();
-        let mb = b.metadata().and_then(|m| m.modified()).ok();
-        mb.cmp(&ma)
-    });
-    files
+    files.sort_by_key(|(_, mtime)| std::cmp::Reverse(*mtime));
+    files.into_iter().map(|(p, _)| p).collect()
 }
 
 /// Touches du pop-up Chats. Retourne `true` s'il faut le fermer.
@@ -4624,16 +4627,18 @@ fn handle_chats_key(app: &mut App, code: KeyCode) -> bool {
 fn load_chat_session(app: &mut App, path: &std::path::Path) {
     let active = crate::convo::path();
     if path != active.as_path() {
-        if active.exists() {
-            let current = crate::convo::load(0);
-            if !current.is_empty() {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                let archive = active.with_file_name(format!("conversation_{now}.jsonl"));
-                let _ = std::fs::rename(&active, &archive);
-            }
+        // Tester la vacuité par la taille : l'ancienne version parsait **tout**
+        // l'historique actif (`convo::load(0)`) juste pour savoir s'il était vide.
+        let non_empty = std::fs::metadata(&active)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false);
+        if non_empty {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let archive = active.with_file_name(format!("conversation_{now}.jsonl"));
+            let _ = std::fs::rename(&active, &archive);
         }
         let _ = std::fs::copy(path, &active);
     }
