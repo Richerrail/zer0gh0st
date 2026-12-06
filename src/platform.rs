@@ -414,6 +414,39 @@ pub fn open_file(path: &str) -> std::io::Result<std::process::Child> {
     }
 }
 
+/// Désactive le mode « QuickEdit » de la console Windows.
+///
+/// QuickEdit met la sortie en pause dès qu'on clique ou sélectionne dans la
+/// console ; l'application paraît gelée jusqu'à une touche. Une TUI plein écran
+/// gère elle-même la sélection : ce mode doit rester coupé.
+#[cfg(windows)]
+pub fn disable_quick_edit() {
+    use std::ffi::c_void;
+
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const ENABLE_QUICK_EDIT_MODE: u32 = 0x0040;
+    const ENABLE_EXTENDED_FLAGS: u32 = 0x0080;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(n: u32) -> *mut c_void;
+        fn GetConsoleMode(h: *mut c_void, mode: *mut u32) -> i32;
+        fn SetConsoleMode(h: *mut c_void, mode: u32) -> i32;
+    }
+
+    unsafe {
+        let h = GetStdHandle(STD_INPUT_HANDLE);
+        let mut mode = 0u32;
+        if GetConsoleMode(h, &mut mode) != 0 {
+            let new_mode = (mode & !ENABLE_QUICK_EDIT_MODE) | ENABLE_EXTENDED_FLAGS;
+            let _ = SetConsoleMode(h, new_mode);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn disable_quick_edit() {}
+
 /// Réactive la capture souris du terminal.
 ///
 /// Utile après avoir lancé un programme externe : celui-ci a pu hériter du
@@ -435,6 +468,8 @@ pub fn restore_mouse_capture() {
         // Mode brut d'abord, puis capture souris : un programme tiers ayant
         // hérité de la console a pu modifier l'un ou l'autre.
         let _ = enable_raw_mode();
+        // Un processus enfant (navigateur, outil) a pu réactiver QuickEdit.
+        disable_quick_edit();
         let _ = crossterm::execute!(std::io::stdout(), EnableMouseCapture);
     }
     #[cfg(not(windows))]

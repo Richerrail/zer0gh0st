@@ -1267,6 +1267,45 @@ pub fn kb_purge() -> Result<Vec<String>> {
     )])
 }
 
+/// Cache d'embeddings : statistiques, purge ou limite en Mio.
+pub fn kb_cache(action: Option<&str>) -> Result<Vec<String>> {
+    let action = action.map(|s| s.trim().to_ascii_lowercase());
+    match action.as_deref() {
+        None | Some("") | Some("stats") => {
+            let (entries, bytes) = crate::knowledge::embedding_cache_stats()?;
+            let limit = crate::knowledge::embedding_cache_limit_bytes();
+            let limit = if limit == 0 {
+                "illimitée".to_string()
+            } else {
+                format!("{} Mio", limit / (1024 * 1024))
+            };
+            Ok(vec![format!(
+                "Cache embeddings : {entries} entrée(s), {:.1} Mio / limite {}",
+                bytes as f64 / (1024.0 * 1024.0),
+                limit
+            )])
+        }
+        Some("purge") => {
+            let n = crate::knowledge::purge_embedding_cache()?;
+            Ok(vec![format!(
+                "Cache embeddings purgé : {n} entrée(s) supprimée(s)."
+            )])
+        }
+        Some(other) => {
+            let mb: u64 = other
+                .parse()
+                .map_err(|_| anyhow!("usage: kb cache [stats|purge|<Mio>]"))?;
+            if mb == 0 {
+                return Ok(vec!["Limite de cache retirée (illimitée).".to_string()]);
+            }
+            let n = crate::knowledge::limit_embedding_cache(mb.saturating_mul(1024 * 1024))?;
+            Ok(vec![format!(
+                "Cache embeddings limité à {mb} Mio : {n} entrée(s) évincée(s)."
+            )])
+        }
+    }
+}
+
 /// Retire de l'index les sources dont le chemin contient `pattern`.
 pub fn kb_dedupe() -> Result<Vec<String>> {
     let n = crate::knowledge::dedupe_sources()?;

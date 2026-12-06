@@ -426,11 +426,10 @@ pub async fn run_turn_budgeted(
                 &call.function.arguments,
             );
             let result = if risk.is_destructive() {
-                let _ = ui.send(UiEvent::ConfirmRequest {
-                    tool: call.function.name.clone(),
-                    args: call.function.arguments.clone(),
-                    risk,
-                });
+                // Le modal est envoyé par `confirm::request` uniquement s'il y a
+                // réellement une attente. En mode /yolo, `request` confirme
+                // immédiatement : aucun modal ne doit s'ouvrir et bloquer la
+                // barre de chat.
                 match crate::confirm::request(
                     &call.function.name,
                     &call.function.arguments,

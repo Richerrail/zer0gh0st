@@ -1,5 +1,6 @@
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
@@ -265,11 +266,95 @@ async fn embedding_target() -> Result<(String, String, Option<String>)> {
     Ok((model, base_url, key))
 }
 
+/// Vrai si le modele cible est servi par le `llama-server` local.
+///
+/// `local-embed/...` est le prefixe pose par `zer0 embeddings set local-embed`.
+/// On teste aussi le nom court, au cas ou le prefixe serait absent.
+fn is_local_embedder(model: &str) -> bool {
+    let m = model.trim();
+    m.starts_with("local-embed/")
+        || m.starts_with("local/")
+        || m == "bge-m3"
+        || m.starts_with("bge-m3")
+}
+
+/// Normalise un texte pour l'embedder **local** (llama-server).
+///
+/// Constat mesure sur `llama-server` b13004 et b13024 : `POST /v1/embeddings`
+/// renvoie `500 invalid unordered_map<K, T> key` des que le texte contient un
+/// blanc vertical (`\n`, `\r`, `\t`) ou l'un des caracteres absents du
+/// vocabulaire du modele (`\u{2026}` ellipsis, `\u{00b2}` carre). Verifie
+/// avec curl : le defaut est dans le serveur, pas dans zer0.
+///
+/// On remplace donc ces caracteres par un equivalent ASCII avant l'appel. Le
+/// texte stocke dans `knowledge` reste **intact** : seule la requete
+/// d'embedding est normalisee. Les providers distants ne sont pas touches.
+pub fn sanitize_for_local_embedder(text: &str) -> Cow<'_, str> {
+    const NS: &[char] = &[
+        '\u{2026}', // ellipsis
+        '\u{00b2}', // exposant 2
+        '\u{00b3}', // exposant 3
+        '\u{2070}', '\u{00b9}', '\u{2074}', '\u{2075}', '\u{2076}', '\u{2077}', '\u{2078}',
+        '\u{2079}',
+    ];
+    let needs = text.chars().any(|ch| {
+        ch == '\n'
+            || ch == '\r'
+            || ch == '\t'
+            || ch == '\u{0b}'
+            || ch == '\u{0c}'
+            || NS.contains(&ch)
+    });
+    if !needs {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for ch in text.chars() {
+        match ch {
+            '\n' | '\r' | '\t' | '\u{0b}' | '\u{0c}' => out.push(' '),
+            '\u{2026}' => out.push_str("..."),
+            '\u{00b2}' => out.push('2'),
+            '\u{00b3}' => out.push('3'),
+            '\u{2070}' => out.push('0'),
+            '\u{00b9}' => out.push('1'),
+            '\u{2074}' => out.push('4'),
+            '\u{2075}' => out.push('5'),
+            '\u{2076}' => out.push('6'),
+            '\u{2077}' => out.push('7'),
+            '\u{2078}' => out.push('8'),
+            '\u{2079}' => out.push('9'),
+            _ => out.push(ch),
+        }
+    }
+    // Compacte les espaces multiples crees par la substitution.
+    let mut compact = String::with_capacity(out.len());
+    let mut prev_space = false;
+    for ch in out.chars() {
+        if ch == ' ' {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        compact.push(ch);
+    }
+    Cow::Owned(compact)
+}
+
 /// Call an OpenAI-compatible `/embeddings` endpoint.
 pub async fn embed(text: &str) -> Result<Vec<f32>> {
     let (model, base_url, key) = embedding_target().await?;
     let url = format!("{}/embeddings", base_url.trim_end_matches('/'));
-    let body = serde_json::json!({ "model": model, "input": text });
+    // llama-server local casse sur les blancs verticaux et quelques caracteres
+    // hors vocabulaire : on normalise la requete, pas le texte stocke.
+    let payload = if is_local_embedder(&model) {
+        sanitize_for_local_embedder(text).into_owned()
+    } else {
+        text.to_string()
+    };
+    let body = serde_json::json!({ "model": model, "input": payload });
     let mut req = http_client::HTTP_CLIENT.post(&url).json(&body);
     if let Some(k) = key {
         req = req.bearer_auth(k);
@@ -304,7 +389,17 @@ pub async fn embed_batch(texts: &[String]) -> Result<Vec<Vec<f32>>> {
     }
     let (model, base_url, key) = embedding_target().await?;
     let url = format!("{}/embeddings", base_url.trim_end_matches('/'));
-    let body = serde_json::json!({ "model": model, "input": texts });
+    // Meme normalisation que `embed` : le serveur local refuse les blancs
+    // verticaux et quelques caracteres hors vocabulaire.
+    let payload: Vec<String> = if is_local_embedder(&model) {
+        texts
+            .iter()
+            .map(|t| sanitize_for_local_embedder(t).into_owned())
+            .collect()
+    } else {
+        texts.to_vec()
+    };
+    let body = serde_json::json!({ "model": model, "input": payload });
     let mut req = http_client::HTTP_CLIENT.post(&url).json(&body);
     if let Some(k) = key {
         req = req.bearer_auth(k);

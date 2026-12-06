@@ -131,7 +131,10 @@ pub async fn request(
             resp: Some(tx),
         });
     }
-    // L'UI est notifiée via le UiEvent::ConfirmRequest envoyé par l'appelant.
+    // Prévient la TUI seulement maintenant : une réponse est réellement
+    // attendue. En mode /yolo on est déjà sorti plus haut, donc pas de modal.
+    notify(tool, args, risk);
+    // L'UI est notifiée via le UiEvent::ConfirmRequest envoyé ci-dessus.
     // On attend la réponse, ou l'annulation du tour.
     tokio::select! {
         biased;
@@ -206,6 +209,54 @@ mod tests {
         });
         assert_eq!(d, Decision::Confirm);
         set_yolo(false);
+        detach_ui();
+    }
+
+    #[test]
+    fn yolo_does_not_notify_modal() {
+        let _g = crate::confirm::test_lock();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        attach_ui_with(tx);
+        set_yolo(true);
+        let d = tokio::runtime::Runtime::new().unwrap().block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                request("code_exec", "rm -rf x", RiskLevel::Shell, None, None),
+            )
+            .await
+            .expect("request a bloqué malgré yolo")
+        });
+        assert_eq!(d, Decision::Confirm);
+        assert!(
+            rx.try_recv().is_err(),
+            "aucun modal ne doit être envoyé quand /yolo confirme déjà"
+        );
+        set_yolo(false);
+        detach_ui();
+    }
+
+    #[test]
+    fn non_yolo_notifies_modal() {
+        let _g = crate::confirm::test_lock();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        attach_ui_with(tx);
+        set_yolo(false);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let handle = rt
+            .spawn(async { request("code_exec", "rm -rf x", RiskLevel::Shell, None, None).await });
+        let event = rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                .await
+                .expect("aucun modal reçu")
+                .expect("canal fermé")
+        });
+        assert!(matches!(
+            event,
+            crate::event::UiEvent::ConfirmRequest { .. }
+        ));
+        assert!(respond(Decision::Confirm));
+        let d = rt.block_on(async { handle.await.unwrap() });
+        assert_eq!(d, Decision::Confirm);
         detach_ui();
     }
 

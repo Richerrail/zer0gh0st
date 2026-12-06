@@ -52,6 +52,10 @@ pub struct SessionMeta {
     pub tool_call_count: u32,
     pub message_count: u32,
     pub bytes_transcript: u64,
+    /// Cout cumule de la session en USD, d'apres les `UiEvent::Usage`.
+    /// Persiste pour que la reprise (`--continue`) retablisse le total.
+    #[serde(default)]
+    pub cost_usd: f64,
     #[serde(default)]
     pub tags: Vec<String>,
 }
@@ -220,6 +224,9 @@ pub struct ReplayResult {
     pub state: ReplayState,
     pub warnings: Vec<String>,
     pub truncated: bool,
+    /// Metadonnees de la session, si `meta.json` est lisible. Permet de
+    /// restaurer le cout cumule a la reprise.
+    pub meta: Option<SessionMeta>,
 }
 
 /// Rejoue les événements pour reconstruire l'état.
@@ -285,6 +292,7 @@ pub fn replay(events: &[SessionEvent]) -> ReplayResult {
         state,
         warnings,
         truncated: false,
+        meta: None,
     }
 }
 
@@ -382,6 +390,11 @@ pub fn load_and_replay(id: &str) -> io::Result<ReplayResult> {
     let (events, truncated) = load_events(&dir.join("transcript.jsonl"))?;
     let mut r = replay(&events);
     r.truncated = truncated;
+    // `meta.json` best-effort : un fichier absent ou corrompu ne doit pas
+    // empecher la reprise du transcript.
+    r.meta = fs::read_to_string(dir.join("meta.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<SessionMeta>(&s).ok());
     Ok(r)
 }
 
@@ -537,6 +550,7 @@ pub fn create_session(
         tool_call_count: 0,
         message_count: 0,
         bytes_transcript: 0,
+        cost_usd: 0.0,
         tags: Vec::new(),
     };
     write_meta_atomic(&dir.join("meta.json"), &meta)?;
@@ -815,6 +829,7 @@ mod tests {
                 tool_call_count: 0,
                 message_count: 0,
                 bytes_transcript: 0,
+                cost_usd: 0.0,
                 tags: vec![],
             };
             write_meta_atomic(&dir.join("meta.json"), &meta).unwrap();

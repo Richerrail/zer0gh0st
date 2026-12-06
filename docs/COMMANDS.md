@@ -540,6 +540,14 @@ Rebuild the FTS5 index
 
 Retire de l'index les sources dont le fichier n'existe plus
 
+#### `zer0 kb cache`
+
+Cache d'embeddings : stats (défaut), purge, ou limite en Mio
+
+| Option | Description |
+|---|---|
+| ` <ACTION>` | `stats`, `purge`, ou une limite en Mio (ex. `128`) |
+
 #### `zer0 kb dedupe`
 
 Fusionne les sources en double (chemin absolu vs relatif)

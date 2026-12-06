@@ -9,7 +9,7 @@ use anyhow::{anyhow, Result};
 use futures_util::StreamExt;
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -197,6 +197,10 @@ pub fn dedupe_sources_on(c: &Connection) -> Result<usize> {
             "INSERT INTO knowledge_fts(knowledge_fts) VALUES('rebuild')",
             [],
         )?;
+        // Les sources ont été renommées : l'état par source n'est plus fiable.
+        // Un dedupe est rare ; forcer une ré-ingestion est plus sûr que de
+        // risquer de sauter un fichier mal indexé.
+        c.execute("DELETE FROM ingest_state", [])?;
     }
     Ok(changed)
 }
@@ -221,6 +225,19 @@ pub fn purge_missing_on<F: Fn(&str) -> bool>(c: &Connection, exists: F) -> Resul
     let missing: Vec<String> = sources.into_iter().filter(|s| !exists(s)).collect();
     for src in &missing {
         c.execute("DELETE FROM knowledge WHERE source = ?1", params![src])?;
+        c.execute("DELETE FROM ingest_state WHERE source = ?1", params![src])?;
+    }
+    // Les fichiers vides n'ont aucune ligne `knowledge` mais peuvent avoir un
+    // état d'ingestion : on le nettoie aussi s'ils ont disparu du disque.
+    let mut stmt = c.prepare("SELECT DISTINCT source FROM ingest_state")?;
+    let state_sources: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
+    for src in state_sources {
+        if !exists(&src) {
+            c.execute("DELETE FROM ingest_state WHERE source = ?1", params![src])?;
+        }
     }
     if !missing.is_empty() {
         c.execute(
@@ -240,6 +257,10 @@ pub fn purge_missing() -> Result<usize> {
 pub fn drop_source_on(c: &Connection, pattern: &str) -> Result<usize> {
     let pat = format!("%{}%", pattern.trim());
     let n = c.execute("DELETE FROM knowledge WHERE source LIKE ?1", params![pat])?;
+    c.execute(
+        "DELETE FROM ingest_state WHERE source LIKE ?1",
+        params![pat],
+    )?;
     if n > 0 {
         c.execute(
             "INSERT INTO knowledge_fts(knowledge_fts) VALUES('rebuild')",
@@ -373,18 +394,63 @@ fn init(c: &Connection) -> Result<()> {
              embedder     TEXT NOT NULL,
              vector       BLOB NOT NULL
          );
+         CREATE TABLE IF NOT EXISTS ingest_state(
+             source   TEXT PRIMARY KEY,
+             mtime_ns INTEGER NOT NULL,
+             size     INTEGER NOT NULL,
+             embedder TEXT,
+             chunks   INTEGER NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS embedding_cache(
              hash     TEXT NOT NULL,
              embedder TEXT NOT NULL,
              vector   BLOB NOT NULL,
              PRIMARY KEY(hash, embedder)
          );
+         CREATE TABLE IF NOT EXISTS embedding_cache_meta(
+             id          INTEGER PRIMARY KEY CHECK (id = 1),
+             total_bytes INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE TRIGGER IF NOT EXISTS embedding_cache_insert
+         AFTER INSERT ON embedding_cache
+         BEGIN
+             UPDATE embedding_cache_meta
+             SET total_bytes = total_bytes + LENGTH(NEW.vector)
+             WHERE id = 1;
+         END;
+         CREATE TRIGGER IF NOT EXISTS embedding_cache_update
+         AFTER UPDATE OF vector ON embedding_cache
+         BEGIN
+             UPDATE embedding_cache_meta
+             SET total_bytes = total_bytes - LENGTH(OLD.vector) + LENGTH(NEW.vector)
+             WHERE id = 1;
+         END;
+         CREATE TRIGGER IF NOT EXISTS embedding_cache_delete
+         AFTER DELETE ON embedding_cache
+         BEGIN
+             UPDATE embedding_cache_meta
+             SET total_bytes = total_bytes - LENGTH(OLD.vector)
+             WHERE id = 1;
+         END;
          CREATE TRIGGER IF NOT EXISTS knowledge_delete_embeddings
          AFTER DELETE ON knowledge
          BEGIN
              DELETE FROM embeddings WHERE knowledge_id = OLD.id;
          END;",
     )?;
+    // Initialise le compteur une seule fois (bases existantes créées avant lui).
+    let meta_ready: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM embedding_cache_meta WHERE id = 1)",
+        [],
+        |r| r.get(0),
+    )?;
+    if !meta_ready {
+        c.execute(
+            "INSERT INTO embedding_cache_meta(id, total_bytes)
+             SELECT 1, COALESCE(SUM(LENGTH(vector)), 0) FROM embedding_cache",
+            [],
+        )?;
+    }
     // FTS5 (contenu externe = table knowledge).
     c.execute_batch(
         "CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts
@@ -471,13 +537,107 @@ fn embedding_cache_get(c: &Connection, hash: &str, embedder: &str) -> Option<Vec
 }
 
 /// Mémorise un vecteur calculé. Best effort : le cache ne doit pas faire
-/// échouer une ingestion.
+/// échouer une ingestion. Upsert plutôt que REPLACE : le trigger de mise à
+/// jour du compteur d'octets doit voir les remplacements.
 fn embedding_cache_put(c: &Connection, hash: &str, embedder: &str, vector: &[f32]) {
     if let Ok(mut stmt) = c.prepare_cached(
-        "INSERT OR REPLACE INTO embedding_cache(hash, embedder, vector) VALUES (?1, ?2, ?3)",
+        "INSERT INTO embedding_cache(hash, embedder, vector) VALUES (?1, ?2, ?3)
+         ON CONFLICT(hash, embedder) DO UPDATE SET vector = excluded.vector",
     ) {
         let _ = stmt.execute(params![hash, embedder, f32_to_blob(vector)]);
     }
+}
+
+/// Limite du cache d'embeddings en octets (0 = illimitée).
+///
+/// `ZER0_EMBED_CACHE_MAX_MB` (défaut 256, 0 = pas de limite).
+pub fn embedding_cache_limit_bytes() -> u64 {
+    crate::util::env_u64("ZER0_EMBED_CACHE_MAX_MB", 256, 0).saturating_mul(1024 * 1024)
+}
+
+/// Octets actuellement stockés dans le cache d'embeddings.
+fn cache_bytes_on(c: &Connection) -> Result<i64> {
+    let bytes: Option<i64> = c
+        .query_row(
+            "SELECT total_bytes FROM embedding_cache_meta WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(b) = bytes {
+        return Ok(b);
+    }
+    // Filet de sécurité : compteur absent (base très ancienne ou meta perdue).
+    let b: i64 = c.query_row(
+        "SELECT COALESCE(SUM(LENGTH(vector)), 0) FROM embedding_cache",
+        [],
+        |r| r.get(0),
+    )?;
+    let _ = c.execute(
+        "INSERT OR REPLACE INTO embedding_cache_meta(id, total_bytes) VALUES (1, ?1)",
+        params![b],
+    );
+    Ok(b)
+}
+
+/// Nombre d'entrées et octets du cache d'embeddings.
+pub fn embedding_cache_stats() -> Result<(i64, i64)> {
+    let c = open()?;
+    let entries: i64 = c.query_row("SELECT COUNT(*) FROM embedding_cache", [], |r| r.get(0))?;
+    Ok((entries, cache_bytes_on(&c)?))
+}
+
+/// Évince les plus anciennes entrées jusqu'à repasser sous `max_bytes`.
+/// FIFO par `rowid` : les entrées de l'ingestion courante, plus récentes,
+/// sont conservées. Retourne le nombre d'entrées supprimées.
+fn limit_cache_on(c: &Connection, max_bytes: u64) -> Result<usize> {
+    if max_bytes == 0 {
+        return Ok(0);
+    }
+    let max = max_bytes as i64;
+    let mut bytes = cache_bytes_on(c)?;
+    if bytes <= max {
+        return Ok(0);
+    }
+    let mut entries: i64 = c.query_row("SELECT COUNT(*) FROM embedding_cache", [], |r| r.get(0))?;
+    let mut removed = 0usize;
+    while bytes > max && entries > 0 {
+        // Nombre d'entrées à retirer, estimé par la taille moyenne : évite de
+        // supprimer 256 entrées quand il suffit d'en enlever 6.
+        let avg = (bytes / entries).max(1);
+        let need = bytes - max;
+        let batch = (need + avg - 1) / avg;
+        let n = c.execute(
+            "DELETE FROM embedding_cache WHERE rowid IN (
+                 SELECT rowid FROM embedding_cache ORDER BY rowid ASC LIMIT ?1
+             )",
+            params![batch],
+        )?;
+        if n == 0 {
+            break;
+        }
+        removed += n;
+        entries -= n as i64;
+        bytes = cache_bytes_on(c)?;
+    }
+    Ok(removed)
+}
+
+/// Applique la limite de cache à la base courante.
+pub fn limit_embedding_cache(max_bytes: u64) -> Result<usize> {
+    let c = open()?;
+    limit_cache_on(&c, max_bytes)
+}
+
+/// Vide complètement le cache d'embeddings. Retourne le nombre d'entrées.
+pub fn purge_embedding_cache() -> Result<usize> {
+    let c = open()?;
+    let n = c.execute("DELETE FROM embedding_cache", [])?;
+    let _ = c.execute(
+        "UPDATE embedding_cache_meta SET total_bytes = 0 WHERE id = 1",
+        [],
+    );
+    Ok(n)
 }
 
 // --------------------------------------------------------------------- search
@@ -1027,11 +1187,15 @@ fn search_blocking(
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IngestReport {
     pub files: usize,
+    /// Fichiers inchangés sautés grâce à `ingest_state`.
+    pub skipped: usize,
     pub chunks: usize,
     /// Chunks dont le vecteur a été calculé et stocké.
     pub embedded: usize,
     /// Chunks dont l'embedding a échoué (le chunk reste indexé en FTS5).
     pub embed_failed: usize,
+    /// Entrées de cache évincées pour respecter la limite d'espace.
+    pub cache_evicted: usize,
     /// Première erreur rencontrée, pour ne pas laisser l'utilisateur deviner.
     pub first_error: Option<String>,
 }
@@ -1045,6 +1209,12 @@ impl IngestReport {
             self.chunks,
             dir.display()
         );
+        if self.skipped > 0 {
+            s.push_str(&format!(
+                "\n  {} fichier(s) inchangé(s) ignoré(s) (ingest_state)",
+                self.skipped
+            ));
+        }
         if self.embed_failed > 0 {
             s.push_str(&format!(
                 "\n⚠ {} chunk(s) SANS vecteur ({} avec) — la recherche reste FTS5 pour eux",
@@ -1055,6 +1225,12 @@ impl IngestReport {
             }
         } else if self.embedded > 0 {
             s.push_str(&format!("\n{} vecteur(s) calculé(s)", self.embedded));
+        }
+        if self.cache_evicted > 0 {
+            s.push_str(&format!(
+                "\n  cache embeddings : {} entrée(s) évincée(s) (limite ZER0_EMBED_CACHE_MAX_MB)",
+                self.cache_evicted
+            ));
         }
         s
     }
@@ -1073,7 +1249,7 @@ impl IngestProgress {
     pub fn pct(&self) -> usize {
         match self.total {
             0 => 100,
-            total => 100 * self.done / total,
+            total => (100 * self.done / total).min(100),
         }
     }
 
@@ -1125,21 +1301,80 @@ pub fn progress_text(p: IngestProgress) -> String {
     out
 }
 
-/// Nombre de chunks produits par un ensemble de fichiers (pré-passe).
+/// Taille d'un chunk d'ingestion, en octets.
+const CHUNK_BYTES: usize = 1200;
+
+/// État d'ingestion d'un fichier : permet de sauter les fichiers inchangés.
+#[derive(Debug, Clone)]
+struct IngestStateRow {
+    mtime_ns: i64,
+    size: i64,
+    embedder: Option<String>,
+    chunks: usize,
+}
+
+/// Nombre de chunks estimé à partir de la taille du fichier.
 ///
-/// Une pré-passe plutôt qu'une estimation : l'utilisateur voit un vrai
-/// « 128 / 249 », pas un compteur qui s'allonge en cours de route.
-fn count_chunks(files: &[PathBuf]) -> usize {
-    let mut total = 0;
-    for f in files {
-        if let Ok(text) = std::fs::read_to_string(f) {
-            total += chunks(&text, 1200)
-                .iter()
-                .filter(|c| !c.trim().is_empty())
-                .count();
-        }
+/// Sert uniquement à la progression : le nombre exact est dans
+/// `report.chunks`. Cela évite une pré-passe qui relisait tout le corpus.
+fn estimate_chunks(size: i64) -> usize {
+    if size <= 0 {
+        0
+    } else {
+        (size as usize).div_ceil(CHUNK_BYTES)
     }
-    total
+}
+
+fn mtime_ns(md: &std::fs::Metadata) -> i64 {
+    md.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+fn load_ingest_state(c: &Connection) -> Result<HashMap<String, IngestStateRow>> {
+    let mut stmt =
+        c.prepare("SELECT source, mtime_ns, size, embedder, chunks FROM ingest_state")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            IngestStateRow {
+                mtime_ns: r.get(1)?,
+                size: r.get(2)?,
+                embedder: r.get(3)?,
+                chunks: r.get::<_, i64>(4)? as usize,
+            },
+        ))
+    })?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (source, state) = row?;
+        out.insert(source, state);
+    }
+    Ok(out)
+}
+
+fn save_ingest_state(c: &Connection, rows: &[(String, IngestStateRow)]) -> Result<()> {
+    let mut stmt = c.prepare_cached(
+        "INSERT INTO ingest_state(source, mtime_ns, size, embedder, chunks)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(source) DO UPDATE SET
+             mtime_ns = excluded.mtime_ns,
+             size = excluded.size,
+             embedder = excluded.embedder,
+             chunks = excluded.chunks",
+    )?;
+    for (source, state) in rows {
+        stmt.execute(params![
+            source,
+            state.mtime_ns,
+            state.size,
+            &state.embedder,
+            state.chunks as i64
+        ])?;
+    }
+    Ok(())
 }
 
 /// Chunks validés entre deux `COMMIT`. Un `Ctrl+C` conserve donc les chunks
@@ -1412,54 +1647,88 @@ pub async fn ingest_dir_with(
         return Err(anyhow!("aucun fichier texte dans {}", dir.display()));
     }
 
-    // Total connu à l'avance : la progression est honnête dès le premier chunk.
-    let total = count_chunks(&files);
-    let started = std::time::Instant::now();
-
     let mut c = open()?;
-    // Transaction par paquets de `COMMIT_EVERY` chunks : un fsync par chunk
-    // serait très lent, une transaction unique perdrait tout en cas d'arrêt.
-    c.execute_batch("BEGIN")?;
     let embedder = if embed {
         crate::memory::embedder_id()
     } else {
         None
     };
-    let mut report = IngestReport::default();
+    let known = load_ingest_state(&c)?;
 
-    // Découpage par **budget de chunks** : la mémoire est bornée par la vague,
-    // indépendamment du nombre/taille des fichiers. Un gros fichier est coupé
-    // en plusieurs vagues comme n'importe quel autre.
+    // Planification : un fichier inchangé (même mtime, taille et embedder)
+    // est sauté sans lecture ni réécriture.
+    let mut jobs: Vec<(PathBuf, String, i64, i64)> = Vec::new();
+    let mut skipped = 0usize;
+    for f in &files {
+        let Ok(md) = std::fs::metadata(f) else {
+            continue;
+        };
+        let size = md.len() as i64;
+        let mtime = mtime_ns(&md);
+        let source = canonical_source(&f.to_string_lossy());
+        let unchanged = known
+            .get(&source)
+            .is_some_and(|s| s.mtime_ns == mtime && s.size == size && s.embedder == embedder);
+        if unchanged {
+            skipped += 1;
+        } else {
+            jobs.push((f.clone(), source, mtime, size));
+        }
+    }
+
+    let mut report = IngestReport {
+        skipped,
+        ..IngestReport::default()
+    };
+    if jobs.is_empty() {
+        return Ok(report);
+    }
+
+    // Progression estimée par la taille : plus de pré-passe qui relisait tout
+    // le corpus. Le nombre exact est dans `report.chunks` à la fin.
+    let total: usize = jobs
+        .iter()
+        .map(|(_, _, _, size)| estimate_chunks(*size))
+        .sum();
+    let started = std::time::Instant::now();
+
+    // Transaction par paquets de `COMMIT_EVERY` chunks : un fsync par chunk
+    // serait très lent, une transaction unique perdrait tout en cas d'arrêt.
+    c.execute_batch("BEGIN")?;
     let budget = ingest_chunk_budget();
     let mut wave: Vec<WaveChunk> = Vec::with_capacity(budget);
     let mut failed_ids: Vec<i64> = Vec::new();
-    for f in &files {
-        let Ok(text) = std::fs::read_to_string(f) else {
+    let mut pending_states: Vec<(String, IngestStateRow)> = Vec::new();
+
+    for (path, source, mtime, size) in &jobs {
+        let Ok(text) = std::fs::read_to_string(path) else {
             continue;
         };
-        let source = canonical_source(&f.to_string_lossy());
         // remplace les entrées précédentes de ce fichier (toute forme de chemin)
         {
             let mut del = c.prepare_cached("DELETE FROM knowledge WHERE source = ?1")?;
             del.execute(params![source])?;
             // … y compris les anciennes formes non canoniques du même fichier
-            for old in legacy_source_forms(&source) {
-                if old != source {
+            for old in legacy_source_forms(source) {
+                if old != *source {
                     del.execute(params![old])?;
+                    c.execute("DELETE FROM ingest_state WHERE source = ?1", params![old])?;
                 }
             }
         }
 
-        let sujet = f
+        let sujet = path
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
         report.files += 1;
 
-        for ch in chunks(&text, 1200) {
+        let mut file_chunks = 0usize;
+        for ch in chunks(&text, CHUNK_BYTES) {
             if ch.trim().is_empty() {
                 continue;
             }
+            file_chunks += 1;
             wave.push(WaveChunk {
                 source: source.clone(),
                 sujet: sujet.clone(),
@@ -1479,6 +1748,16 @@ pub async fn ingest_dir_with(
                 .await?;
             }
         }
+
+        pending_states.push((
+            source.clone(),
+            IngestStateRow {
+                mtime_ns: *mtime,
+                size: *size,
+                embedder: embedder.clone(),
+                chunks: file_chunks,
+            },
+        ));
     }
     flush_wave(
         &mut c,
@@ -1502,7 +1781,25 @@ pub async fn ingest_dir_with(
         }
     }
     prune_orphans_on(&c)?;
+    let cache_limit = embedding_cache_limit_bytes();
+    if cache_limit > 0 {
+        report.cache_evicted = limit_cache_on(&c, cache_limit)?;
+    }
+    // On ne mémorise l'état que si tous les vecteurs sont là : sinon le
+    // prochain run doit retenter les fichiers, pas les considérer comme faits.
+    if report.embed_failed == 0 {
+        save_ingest_state(&c, &pending_states)?;
+    }
     c.execute_batch("COMMIT")?;
+
+    // L'estimation a pu dépasser le nombre réel : on force un dernier point à 100 %.
+    if report.chunks > 0 {
+        progress(IngestProgress {
+            done: report.chunks,
+            total: report.chunks,
+            elapsed: started.elapsed(),
+        });
+    }
     Ok(report)
 }
 
@@ -1516,7 +1813,7 @@ pub async fn add(source: &str, sujet: &str, text: &str, embed: bool) -> Result<(
     if text.trim().is_empty() {
         return Err(anyhow!("texte vide"));
     }
-    let parts: Vec<String> = chunks(text, 1200)
+    let parts: Vec<String> = chunks(text, CHUNK_BYTES)
         .into_iter()
         .filter(|c| !c.trim().is_empty())
         .collect();
@@ -1547,6 +1844,12 @@ pub async fn add(source: &str, sujet: &str, text: &str, embed: bool) -> Result<(
         let c = open()?;
         c.execute_batch("BEGIN")?;
         c.execute("DELETE FROM knowledge WHERE source = ?1", params![source])?;
+        // Une source ajoutée manuellement ne doit plus être considérée comme
+        // « inchangée » par une future ingestion de fichiers.
+        c.execute(
+            "DELETE FROM ingest_state WHERE source = ?1",
+            params![source],
+        )?;
         let mut stmt_knowledge =
             c.prepare_cached("INSERT INTO knowledge(sujet, contenu, source) VALUES (?1, ?2, ?3)")?;
         let mut stmt_fts = c.prepare_cached(
@@ -1660,9 +1963,23 @@ pub fn stats() -> Result<String> {
         |r| r.get(0),
     )?;
     let embedder = crate::memory::embedder_id();
+    let (cache_entries, cache_bytes) = (
+        c.query_row("SELECT COUNT(*) FROM embedding_cache", [], |r| {
+            r.get::<_, i64>(0)
+        })?,
+        cache_bytes_on(&c)?,
+    );
+    let limit = embedding_cache_limit_bytes();
+    let limit_label = if limit == 0 {
+        "illimitée".to_string()
+    } else {
+        format!("{} Mio", limit / (1024 * 1024))
+    };
     let mut out = format!(
-        "Base de connaissance : {}\n  entrées (chunks) : {entries}\n  fichiers         : {files}\n  vecteurs         : {vecs}\n  embedder         : {}\n  recherche        : {}",
+        "Base de connaissance : {}\n  entrées (chunks) : {entries}\n  fichiers         : {files}\n  vecteurs         : {vecs}\n  cache embeddings : {cache_entries} entrée(s), {:.1} Mio / limite {}\n  embedder         : {}\n  recherche        : {}",
         db_path().display(),
+        cache_bytes as f64 / (1024.0 * 1024.0),
+        limit_label,
         embedder.as_deref().unwrap_or("(aucun)"),
         search_mode(embedder.as_deref(), vecs)
     );
@@ -1793,6 +2110,47 @@ mod tests {
     }
 
     #[test]
+    fn embedding_cache_update_adjusts_bytes() {
+        let c = mem_db();
+        embedding_cache_put(&c, "h", "e", &[1.0; 4]);
+        assert_eq!(cache_bytes_on(&c).unwrap(), 16);
+        embedding_cache_put(&c, "h", "e", &[1.0; 8]);
+        assert_eq!(cache_bytes_on(&c).unwrap(), 32);
+        let entries: i64 = c
+            .query_row("SELECT COUNT(*) FROM embedding_cache", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(entries, 1);
+    }
+
+    #[test]
+    fn embedding_cache_limit_evicts_oldest_first() {
+        let c = mem_db();
+        for i in 0..10 {
+            embedding_cache_put(&c, &format!("h{i}"), "e", &[i as f32; 4]);
+        }
+        assert_eq!(cache_bytes_on(&c).unwrap(), 160);
+        // 4 entrées × 16 octets = 64 octets.
+        let removed = limit_cache_on(&c, 64).unwrap();
+        assert_eq!(removed, 6);
+        assert_eq!(cache_bytes_on(&c).unwrap(), 64);
+        let entries: i64 = c
+            .query_row("SELECT COUNT(*) FROM embedding_cache", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(entries, 4);
+        assert!(embedding_cache_get(&c, "h9", "e").is_some());
+        assert!(embedding_cache_get(&c, "h0", "e").is_none());
+    }
+
+    #[test]
+    fn embedding_cache_purge_resets_bytes() {
+        let c = mem_db();
+        embedding_cache_put(&c, "h", "e", &[1.0; 4]);
+        assert_eq!(cache_bytes_on(&c).unwrap(), 16);
+        assert_eq!(c.execute("DELETE FROM embedding_cache", []).unwrap(), 1);
+        assert_eq!(cache_bytes_on(&c).unwrap(), 0);
+    }
+
+    #[test]
     fn deleting_knowledge_cascades_embeddings() {
         let c = mem_db();
         add(&c, "sujet", "contenu", "source");
@@ -1894,18 +2252,144 @@ mod tests {
     }
 
     #[test]
-    fn chunk_count_matches_what_ingest_will_insert() {
-        let dir = std::env::temp_dir().join(format!("z0-chunks-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let a = dir.join("a.md");
-        std::fs::write(&a, "x".repeat(2500)).unwrap(); // 3 chunks de 1200
-        let b = dir.join("b.txt");
-        std::fs::write(&b, "court").unwrap(); // 1 chunk
-        let empty = dir.join("c.md");
-        std::fs::write(&empty, "   \n").unwrap(); // ignoré
-        let files = vec![a, b, empty];
-        assert_eq!(count_chunks(&files), 4);
-        let _ = std::fs::remove_dir_all(&dir);
+    fn estimate_chunks_is_a_size_ceiling() {
+        assert_eq!(estimate_chunks(0), 0);
+        assert_eq!(estimate_chunks(1), 1);
+        assert_eq!(estimate_chunks(CHUNK_BYTES as i64), 1);
+        assert_eq!(estimate_chunks(CHUNK_BYTES as i64 + 1), 2);
+        assert_eq!(estimate_chunks(2500), 3);
+    }
+
+    #[test]
+    fn ingest_state_round_trips_and_updates() {
+        let c = mem_db();
+        let row = IngestStateRow {
+            mtime_ns: 123,
+            size: 456,
+            embedder: Some("e".into()),
+            chunks: 3,
+        };
+        save_ingest_state(&c, &[("/x".to_string(), row)]).unwrap();
+        let map = load_ingest_state(&c).unwrap();
+        assert_eq!(map["/x"].mtime_ns, 123);
+        assert_eq!(map["/x"].size, 456);
+        assert_eq!(map["/x"].embedder.as_deref(), Some("e"));
+        assert_eq!(map["/x"].chunks, 3);
+
+        let row = IngestStateRow {
+            mtime_ns: 124,
+            size: 457,
+            embedder: None,
+            chunks: 4,
+        };
+        save_ingest_state(&c, &[("/x".to_string(), row)]).unwrap();
+        let map = load_ingest_state(&c).unwrap();
+        assert_eq!(map["/x"].mtime_ns, 124);
+        assert_eq!(map["/x"].size, 457);
+        assert_eq!(map["/x"].embedder, None);
+        assert_eq!(map["/x"].chunks, 4);
+    }
+
+    #[test]
+    fn drop_source_clears_ingest_state() {
+        let c = mem_db();
+        let row = || IngestStateRow {
+            mtime_ns: 1,
+            size: 1,
+            embedder: None,
+            chunks: 1,
+        };
+        save_ingest_state(
+            &c,
+            &[
+                ("/drop/a".to_string(), row()),
+                ("/keep/b".to_string(), row()),
+            ],
+        )
+        .unwrap();
+        drop_source_on(&c, "drop").unwrap();
+        let map = load_ingest_state(&c).unwrap();
+        assert!(!map.contains_key("/drop/a"));
+        assert!(map.contains_key("/keep/b"));
+    }
+
+    #[test]
+    fn purge_missing_clears_ingest_state() {
+        let c = mem_db();
+        let row = || IngestStateRow {
+            mtime_ns: 1,
+            size: 1,
+            embedder: None,
+            chunks: 1,
+        };
+        save_ingest_state(
+            &c,
+            &[
+                ("/missing/a".to_string(), row()),
+                ("/exists/b".to_string(), row()),
+            ],
+        )
+        .unwrap();
+        purge_missing_on(&c, |s| s == "/exists/b").unwrap();
+        let map = load_ingest_state(&c).unwrap();
+        assert!(!map.contains_key("/missing/a"));
+        assert!(map.contains_key("/exists/b"));
+    }
+
+    struct EnvGuard {
+        key: &'static str,
+        old: Option<String>,
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.old {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ingest_state_skips_unchanged_and_reprocesses_changed_files() {
+        let base = std::env::temp_dir().join(format!(
+            "z0-ingest-state-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let corpus = base.join("corpus");
+        let data = base.join("data");
+        std::fs::create_dir_all(&corpus).unwrap();
+        let old = std::env::var("ZER0_DATA_DIR").ok();
+        std::env::set_var("ZER0_DATA_DIR", &data);
+        let _guard = EnvGuard {
+            key: "ZER0_DATA_DIR",
+            old,
+        };
+
+        std::fs::write(corpus.join("a.md"), "a".repeat(2500)).unwrap();
+        std::fs::write(corpus.join("b.txt"), "bonjour").unwrap();
+
+        let r1 = ingest_dir_with(&corpus, false, &|_| {}).await.unwrap();
+        assert_eq!(r1.files, 2);
+        assert_eq!(r1.skipped, 0);
+        assert!(r1.chunks >= 3, "chunks={}", r1.chunks);
+
+        let r2 = ingest_dir_with(&corpus, false, &|_| {}).await.unwrap();
+        assert_eq!(r2.files, 0);
+        assert_eq!(r2.chunks, 0);
+        assert_eq!(r2.skipped, 2);
+
+        // Taille différente : détecté même si la résolution de mtime est grossière.
+        std::fs::write(corpus.join("a.md"), "b".repeat(1300)).unwrap();
+        let r3 = ingest_dir_with(&corpus, false, &|_| {}).await.unwrap();
+        assert_eq!(r3.files, 1);
+        assert_eq!(r3.skipped, 1);
+        assert!(r3.chunks >= 1, "chunks={}", r3.chunks);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
