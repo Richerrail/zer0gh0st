@@ -121,20 +121,44 @@ fn cap_output(s: &str) -> String {
 fn wire_messages(
     messages: &[crate::agent::history::ChatMessage],
 ) -> Vec<crate::agent::history::ChatMessage> {
-    messages
-        .iter()
-        .map(|m| {
-            let mut m = m.clone();
-            if let Some(c) = &m.content {
-                if c.contains("```diff") {
-                    m.content = Some(crate::diff::cap_diff_blocks(
-                        c,
-                        crate::diff::MODEL_MAX_LINES,
-                    ));
-                }
+    fn cap(m: &crate::agent::history::ChatMessage) -> crate::agent::history::ChatMessage {
+        let mut m = m.clone();
+        if let Some(c) = &m.content {
+            if c.contains("```diff") {
+                m.content = Some(crate::diff::cap_diff_blocks(
+                    c,
+                    crate::diff::MODEL_MAX_LINES,
+                ));
             }
-            m
-        })
+        }
+        m
+    }
+
+    // Le clonage + le cap des diffs sont indépendants message par message.
+    // En dessous d'un seuil, le coût de création des threads dépasse le travail.
+    const MIN_PARALLEL: usize = 256;
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8);
+    if messages.len() < MIN_PARALLEL || workers <= 1 {
+        return messages.iter().map(cap).collect();
+    }
+
+    let mut slots: Vec<Option<crate::agent::history::ChatMessage>> = vec![None; messages.len()];
+    let per = messages.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        for (out, part) in slots.chunks_mut(per).zip(messages.chunks(per)) {
+            scope.spawn(move || {
+                for (slot, m) in out.iter_mut().zip(part) {
+                    *slot = Some(cap(m));
+                }
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|m| m.expect("slot wire_messages rempli"))
         .collect()
 }
 
@@ -645,5 +669,58 @@ mod tests {
         // … sauf si un autre modèle peut supporter les outils
         assert!(should_failover(Some(400), "model does not support tools"));
         assert!(should_failover(Some(400), "function calling unsupported"));
+    }
+
+    #[test]
+    fn wire_messages_parallel_preserves_order_and_caps() {
+        use crate::agent::history::ChatMessage;
+
+        fn seq(msgs: &[ChatMessage]) -> Vec<ChatMessage> {
+            msgs.iter()
+                .map(|m| {
+                    let mut m = m.clone();
+                    if let Some(c) = &m.content {
+                        if c.contains("```diff") {
+                            m.content = Some(crate::diff::cap_diff_blocks(
+                                c,
+                                crate::diff::MODEL_MAX_LINES,
+                            ));
+                        }
+                    }
+                    m
+                })
+                .collect()
+        }
+
+        // >= MIN_PARALLEL pour emprunter le chemin parallèle.
+        let n = 300usize;
+        let diff = format!(
+            "```diff\n{}```\n",
+            (0..200)
+                .map(|i| format!("+ ligne {i}\n"))
+                .collect::<String>()
+        );
+        let plain = "texte simple ".repeat(50);
+        let mut msgs = Vec::with_capacity(n);
+        for i in 0..n {
+            let body = if i % 3 == 1 {
+                diff.clone()
+            } else {
+                plain.clone()
+            };
+            if i % 2 == 0 {
+                msgs.push(ChatMessage::user(body));
+            } else {
+                msgs.push(ChatMessage::assistant(body, vec![]));
+            }
+        }
+
+        let expected = seq(&msgs);
+        let got = wire_messages(&msgs);
+        assert_eq!(expected.len(), got.len());
+        for (x, y) in expected.iter().zip(&got) {
+            assert_eq!(x.role, y.role);
+            assert_eq!(x.content, y.content);
+        }
     }
 }
