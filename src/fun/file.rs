@@ -29,6 +29,19 @@ pub struct Entry {
     pub up: bool,
 }
 
+/// Listing de dossier mémorisé, avec la `mtime` observée à la construction.
+struct CacheEntry {
+    cwd: PathBuf,
+    show_hidden: bool,
+    dir_mtime: Option<std::time::SystemTime>,
+    entries: Vec<Entry>,
+    last_used: u64,
+}
+
+/// Plafonds du cache : bornés pour ne pas devenir gourmand en mémoire.
+const CACHE_MAX_DIRS: usize = 8;
+const CACHE_MAX_ENTRIES: usize = 50_000;
+
 pub struct FileExplorer {
     pub cwd: PathBuf,
     entries: Vec<Entry>,
@@ -37,6 +50,18 @@ pub struct FileExplorer {
     rows: usize,
     show_hidden: bool,
     status: Option<(String, Instant, bool)>,
+    /// Cache LRU borné des dossiers visités.
+    cache: Vec<CacheEntry>,
+    cache_used: u64,
+    /// Dossier et option auxquels appartiennent `entries` (vide au départ).
+    entries_cwd: PathBuf,
+    entries_hidden: bool,
+    entries_mtime: Option<std::time::SystemTime>,
+}
+
+/// `mtime` d'un dossier, utilisée pour invalider le cache de listing.
+fn dir_mtime(p: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
 /// Lit les métadonnées de plusieurs entrées en parallèle.
@@ -118,6 +143,11 @@ impl FileExplorer {
             rows: 10,
             show_hidden: false,
             status: None,
+            cache: Vec::new(),
+            cache_used: 0,
+            entries_cwd: PathBuf::new(),
+            entries_hidden: false,
+            entries_mtime: None,
         };
         fe.load();
         if let Some(name) = wanted {
@@ -129,6 +159,41 @@ impl FileExplorer {
     }
 
     fn load(&mut self) {
+        self.load_inner(false);
+    }
+
+    fn load_inner(&mut self, force: bool) {
+        // 1) Mémorise le listing courant (sauf refresh forcé du même dossier).
+        if !(force && self.cwd == self.entries_cwd && self.show_hidden == self.entries_hidden) {
+            self.stash_current();
+        }
+        if force {
+            self.cache
+                .retain(|c| !(c.cwd == self.cwd && c.show_hidden == self.show_hidden));
+        }
+        let target_mtime = dir_mtime(&self.cwd);
+
+        // 2) Cache hit : dossier et mtime inchangés.
+        if !force {
+            if let Some(pos) = self.cache.iter().position(|c| {
+                c.cwd == self.cwd
+                    && c.show_hidden == self.show_hidden
+                    && c.dir_mtime == target_mtime
+            }) {
+                let mut e = self.cache.remove(pos);
+                self.cache_used += 1;
+                e.last_used = self.cache_used;
+                self.entries = e.entries;
+                self.entries_cwd = self.cwd.clone();
+                self.entries_hidden = self.show_hidden;
+                self.entries_mtime = e.dir_mtime;
+                self.sel = self.sel.min(self.entries.len().saturating_sub(1));
+                self.clamp_scroll();
+                return;
+            }
+        }
+
+        // 3) Miss : lecture + métadonnées + tri.
         let mut out = Vec::new();
         if let Some(parent) = self.cwd.parent() {
             out.push(Entry {
@@ -139,7 +204,6 @@ impl FileExplorer {
                 up: true,
             });
         }
-        // 1) lire les noms, 2) métadonnées en parallèle, 3) tri.
         let mut raw: Vec<(String, PathBuf)> = Vec::new();
         if let Ok(rd) = std::fs::read_dir(&self.cwd) {
             for e in rd.flatten() {
@@ -163,8 +227,51 @@ impl FileExplorer {
             });
         }
         self.entries = sort_entries(out);
+        self.entries_cwd = self.cwd.clone();
+        self.entries_hidden = self.show_hidden;
+        self.entries_mtime = target_mtime;
         self.sel = self.sel.min(self.entries.len().saturating_sub(1));
         self.clamp_scroll();
+    }
+
+    /// Déplace le listing courant dans le cache, sans cloner les entrées.
+    fn stash_current(&mut self) {
+        if self.entries_cwd.as_os_str().is_empty() {
+            return;
+        }
+        let cwd = self.entries_cwd.clone();
+        let hidden = self.entries_hidden;
+        self.cache
+            .retain(|c| !(c.cwd == cwd && c.show_hidden == hidden));
+        self.cache_used += 1;
+        self.cache.push(CacheEntry {
+            cwd,
+            show_hidden: hidden,
+            dir_mtime: self.entries_mtime,
+            entries: std::mem::take(&mut self.entries),
+            last_used: self.cache_used,
+        });
+        self.evict_cache();
+    }
+
+    /// Évince les entrées les moins récemment utilisées jusqu'aux plafonds.
+    fn evict_cache(&mut self) {
+        loop {
+            let total: usize = self.cache.iter().map(|c| c.entries.len()).sum();
+            if self.cache.len() <= CACHE_MAX_DIRS && total <= CACHE_MAX_ENTRIES {
+                break;
+            }
+            let Some(pos) = self
+                .cache
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, c)| c.last_used)
+                .map(|(i, _)| i)
+            else {
+                break;
+            };
+            self.cache.remove(pos);
+        }
     }
 
     fn clamp_scroll(&mut self) {
@@ -251,7 +358,7 @@ impl FileExplorer {
     }
 
     pub fn refresh(&mut self) {
-        self.load();
+        self.load_inner(true);
         self.flash("liste relue", true);
     }
 
@@ -598,6 +705,11 @@ mod width_tests {
             rows: 5,
             show_hidden: false,
             status: None,
+            cache: Vec::new(),
+            cache_used: 0,
+            entries_cwd: PathBuf::new(),
+            entries_hidden: false,
+            entries_mtime: None,
         };
         for _ in 0..30 {
             fe.move_down();
@@ -644,5 +756,48 @@ mod width_tests {
         let parallel = metadata_entries(&raw);
         assert_eq!(serial, parallel);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_hit_and_refresh_see_new_files() {
+        let dir = std::env::temp_dir().join(format!("zer0-0file-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..50 {
+            std::fs::write(dir.join(format!("f_{i:03}.txt")), b"x").unwrap();
+        }
+        let mut fe = FileExplorer::open(dir.to_str().unwrap());
+        let n = fe.entries.len();
+        fe.load();
+        assert_eq!(fe.entries.len(), n, "un hit ne doit rien changer");
+        std::fs::write(dir.join("nouveau.txt"), b"x").unwrap();
+        fe.refresh();
+        assert_eq!(
+            fe.entries.len(),
+            n + 1,
+            "refresh doit voir le nouveau fichier"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_is_bounded_by_number_of_dirs() {
+        let base = std::env::temp_dir().join(format!("zer0-0file-bound-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        for i in 0..12 {
+            let d = base.join(format!("d{i:02}"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("f.txt"), b"x").unwrap();
+        }
+        let mut fe = FileExplorer::open(base.to_str().unwrap());
+        for i in 0..12 {
+            fe.cwd = base.join(format!("d{i:02}"));
+            fe.load();
+        }
+        assert!(
+            fe.cache.len() <= CACHE_MAX_DIRS,
+            "cache non born? : {}",
+            fe.cache.len()
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
