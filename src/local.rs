@@ -1045,6 +1045,7 @@ pub async fn embed_available() -> bool {
 static LAST_CHAT_SECS: AtomicU64 = AtomicU64::new(0);
 static STARTED_BY_US: AtomicBool = AtomicBool::new(false);
 static IDLE_STOPPED: AtomicBool = AtomicBool::new(false);
+static STOPPED_NOTICE: AtomicBool = AtomicBool::new(false);
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -1053,17 +1054,50 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Marque une activité de chat : réarme la veille et retient l'instant.
+/// Marque une activité de chat : réarme le minuteur de veille.
 pub fn touch_chat_activity() {
     LAST_CHAT_SECS.store(now_secs(), Ordering::Relaxed);
+}
+
+/// Vrai **une seule fois** si l'embedder a été arrêté (veille/mémoire) et
+/// attend une relance manuelle. Le message doit proposer `/embeddings start`.
+pub fn take_embed_stopped_notice() -> bool {
+    STOPPED_NOTICE.swap(false, Ordering::Relaxed)
+}
+
+fn note_embed_stopped() {
+    STOPPED_NOTICE.store(true, Ordering::Relaxed);
+}
+
+fn clear_embed_stopped() {
+    STOPPED_NOTICE.store(false, Ordering::Relaxed);
     IDLE_STOPPED.store(false, Ordering::Relaxed);
 }
 
-/// Relance l'embedder à l'envoi d'un message si `warm_start` est actif.
-///
-/// Non bloquant : la recherche de ce message retombe en FTS si le serveur
-/// n'est pas encore prêt ; le suivant en profite.
+fn total_memory_bytes() -> Option<u64> {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_memory();
+    let total = sys.total_memory();
+    if total == 0 {
+        None
+    } else {
+        Some(total)
+    }
+}
+
+/// Sur Linux ou sur une machine à faible RAM, on ne relance pas l'embedder
+/// automatiquement après une veille/arrêt mémoire : l'utilisateur décide via
+/// `/embeddings start`. Ailleurs, la relance au chat reste automatique.
+pub fn manual_embed_restart() -> bool {
+    cfg!(target_os = "linux")
+        || total_memory_bytes().is_some_and(|total| total < 8 * 1024 * 1024 * 1024)
+}
+
+/// Relance l'embedder à l'envoi d'un message, **sauf** en mode manuel.
 pub fn spawn_embed_restart_for_chat() {
+    if manual_embed_restart() {
+        return;
+    }
     let enabled = crate::config::load_global()
         .embeddings
         .as_ref()
@@ -1093,6 +1127,7 @@ pub async fn embed_idle_watchdog() {
                 let floor = min_available_bytes();
                 if available < floor {
                     if stop_embed_if_owned() {
+                        note_embed_stopped();
                         crate::logging::log_warn(
                             "embed_low_memory_stopped",
                             serde_json::json!({
@@ -1125,6 +1160,7 @@ pub async fn embed_idle_watchdog() {
         }
         if now_secs().saturating_sub(last) >= idle_min.saturating_mul(60) && stop_embed_if_owned() {
             IDLE_STOPPED.store(true, Ordering::Relaxed);
+            note_embed_stopped();
             crate::logging::log_info(
                 "embed_idle_stopped",
                 serde_json::json!({ "idle_min": idle_min }),
@@ -1172,6 +1208,7 @@ pub async fn ensure_embed(wanted: Option<&str>) -> Result<String> {
         // n'a aucun effet sur un serveur déjà lancé. Le dire, sinon on croit
         // l'avoir accéléré (constaté : « j'ai mis 4 threads, rien ne change »).
         set_embed_probe(true);
+        clear_embed_stopped();
         return Ok(
             "serveur d'embedding déjà actif — les threads sont lus à son \
 démarrage : `zer0 kb embed stop` puis relancer pour les changer"

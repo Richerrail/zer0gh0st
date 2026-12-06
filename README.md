@@ -440,8 +440,11 @@ zer0 kb embed status         # serveur, modèle, empreinte
   manuellement n'est jamais adopté ni arrêté.
 - **Mode veille** : `idle_stop_minutes` (défaut 5, `0` désactive) arrête
   l'embedder **lancé par zer0** après N minutes sans chat. Un serveur démarré
-  manuellement (`kb embed start`) n'est jamais arrêté. Le message suivant le
-  relance en arrière-plan.
+  manuellement (`kb embed start`) n'est jamais arrêté.
+- **Relance** : sur **Linux** ou une machine à **faible RAM** (< 8 Gio), pas de
+  relance automatique après une veille/arrêt mémoire — un message clair propose
+  `/embeddings start` (alias `/embed start`). Ailleurs, la relance au message
+  suivant est automatique.
 - **Garde-fou mémoire dynamique** : si la RAM libre tombe sous
   `ZER0_EMBED_MIN_AVAILABLE_MB` (1024 Mio par défaut) — compilation, autre
   charge — zer0 interrompt le démarrage ou arrête son embedder. Il ne revient

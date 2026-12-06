@@ -1063,7 +1063,18 @@ fn start_turn(app: &mut App, text: String, ui_tx: &UnboundedSender<UiEvent>) {
     // Activité de chat : réarme la veille et relance l'embedder s'il avait été
     // arrêté après inactivité (uniquement s'il a été lancé par zer0).
     crate::local::touch_chat_activity();
-    crate::local::spawn_embed_restart_for_chat();
+    if crate::local::manual_embed_restart() {
+        // Linux / faible RAM : pas de relance automatique. On propose une fois.
+        if crate::local::take_embed_stopped_notice() {
+            app.messages.push(ChatMessage::notice(
+                "🧠 Embedder arrêté pour économiser la mémoire. \
+                 Tape `/embeddings start` pour le relancer, \
+                 ou `/embeddings unset` pour le désactiver.",
+            ));
+        }
+    } else {
+        crate::local::spawn_embed_restart_for_chat();
+    }
     // Effacer avant de lancer la tâche : Échap immédiatement après l'envoi
     // ne doit pas être effacé au démarrage asynchrone du tour.
     crate::cancel::clear();
@@ -1453,7 +1464,7 @@ fn handle_command(app: &mut App, text: &str, ui_tx: &UnboundedSender<UiEvent>) {
         "/role" => handle_role(app, &args, ui_tx),
         "/project" => handle_project(app),
         "/memory" => handle_memory(app, &args),
-        "/embeddings" => handle_embeddings(app, &args),
+        "/embed" | "/embeddings" => handle_embeddings(app, &args, ui_tx),
         "/img" => handle_img(app, &args),
         "/update" => cmd_update(app, &args, ui_tx),
         "/zer0push" => cmd_zer0push(app, &args, ui_tx),
@@ -2006,6 +2017,7 @@ fn handle_command(app: &mut App, text: &str, ui_tx: &UnboundedSender<UiEvent>) {
              /project                   config du projet courant\n\
              /memory                    entrées + honnêteté du store\n\
              /embeddings set <p> <m>    embedder de la mémoire sémantique\n\
+             /embeddings start|stop     démarre/arrête le serveur local (alias /embed)\n\
              /remember <texte>           sauvegarde en mémoire\n\
              /recall <requête>           recherche en mémoire\n\
              /forget <id>                supprime une entrée\n\
@@ -4269,18 +4281,46 @@ fn handle_kb(app: &mut App, args: &[&str], ui_tx: &UnboundedSender<UiEvent>) {
         )),
     }
 }
-/// `/embeddings [show|set <provider> <model>|unset]` — embedder de la mémoire.
-/// Un modèle d'embedding ne sert QUE pour `/embeddings` (pas de chat).
-fn handle_embeddings(app: &mut App, args: &[&str]) {
+/// `/embeddings [show|status|start|stop|set <provider> <model>|unset]`.
+/// Un modèle d'embedding ne sert QUE pour la mémoire/RAG (pas de chat).
+fn handle_embeddings(app: &mut App, args: &[&str], ui_tx: &UnboundedSender<UiEvent>) {
+    match args.first().copied() {
+        Some("start") | Some("on") => {
+            app.messages
+                .push(ChatMessage::notice("⏳ démarrage de l'embedder…"));
+            let ui = ui_tx.clone();
+            tokio::spawn(async move {
+                match crate::local::ensure_embed(None).await {
+                    Ok(msg) => {
+                        let _ = ui.send(UiEvent::Info(format!("🧠 {msg}")));
+                    }
+                    Err(e) => {
+                        let _ = ui.send(UiEvent::Error(format!("embedder : {e}")));
+                    }
+                }
+            });
+            return;
+        }
+        Some("stop") => {
+            let stopped = crate::local::stop_embed_if_owned();
+            app.messages.push(ChatMessage::notice(if stopped {
+                "🧠 Embedder arrêté.".to_string()
+            } else {
+                "Aucun serveur d'embedding lancé par zer0 à arrêter.".to_string()
+            }));
+            return;
+        }
+        _ => {}
+    }
     let res = match args.first().copied() {
-        None | Some("show") => Ok(crate::commands::embeddings_show()),
+        None | Some("show") | Some("status") => Ok(crate::commands::embeddings_show()),
         Some("set") => crate::commands::embeddings_set(
             args.get(1).copied().unwrap_or(""),
             args.get(2).copied().unwrap_or(""),
         ),
         Some("unset") | Some("clear") | Some("off") => crate::commands::embeddings_unset(),
         _ => Err(anyhow::anyhow!(
-            "usage: /embeddings [show|set <provider> <model>|unset]\n       \
+            "usage: /embeddings [show|status|start|stop|set <provider> <model>|unset]\n       \
              local (hors ligne, sans clé) : /embeddings set local-embed bge-m3-q8_0\n       \
              le GGUF se récupère par `zer0 kb embed fetch`"
         )),
