@@ -518,9 +518,7 @@ fn progress_body(prog: &str, acc: &str, t0: Instant) -> String {
     if !prog.is_empty() {
         s.push_str(prog);
     }
-    let v: Vec<char> = acc.chars().collect();
-    let start = v.len().saturating_sub(200);
-    let tail: String = v[start..].iter().collect();
+    let tail = tail_chars(acc, 200);
     if !tail.trim().is_empty() {
         s.push('\n');
         s.push_str(tail.trim());
@@ -528,7 +526,20 @@ fn progress_body(prog: &str, acc: &str, t0: Instant) -> String {
     s.chars().take(MAX_MSG).collect()
 }
 
+/// Derniers `n` caractères de `s`.
+///
+/// Ne collecte que la queue (mémoire O(n)) au lieu de tout le texte
+/// (`Vec<char>` de la réponse entière, appelé toutes les 2 s pendant le stream).
+fn tail_chars(s: &str, n: usize) -> String {
+    let mut v: Vec<char> = s.chars().rev().take(n).collect();
+    v.reverse();
+    v.into_iter().collect()
+}
+
 fn chunk(text: &str, max: usize) -> Vec<String> {
+    if max == 0 {
+        return Vec::new();
+    }
     if text.chars().count() <= max {
         return vec![text.to_string()];
     }
@@ -536,16 +547,37 @@ fn chunk(text: &str, max: usize) -> Vec<String> {
     let mut cur = String::new();
     let mut n = 0usize;
     for line in text.split_inclusive('\n') {
-        let l = line.chars().count();
-        if n + l > max && !cur.is_empty() {
-            out.push(std::mem::take(&mut cur));
-            n = 0;
+        // Une ligne plus longue que `max` doit être coupée elle aussi : Telegram
+        // refuse (400) tout message de plus de 4 096 caractères et `send` est
+        // silencieux, donc la réponse disparaîtrait sans trace.
+        let pieces: Vec<&str> = if line.chars().count() > max {
+            char_chunks(line, max)
+        } else {
+            vec![line]
+        };
+        for piece in pieces {
+            let l = piece.chars().count();
+            if n + l > max && !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+                n = 0;
+            }
+            cur.push_str(piece);
+            n += l;
         }
-        cur.push_str(line);
-        n += l;
     }
     if !cur.is_empty() {
         out.push(cur);
+    }
+    out
+}
+
+/// Découpe `s` en tranches d'au plus `max` caractères, aux frontières UTF-8.
+fn char_chunks(mut s: &str, max: usize) -> Vec<&str> {
+    let mut out = Vec::new();
+    while !s.is_empty() {
+        let end = s.char_indices().nth(max).map(|(i, _)| i).unwrap_or(s.len());
+        out.push(&s[..end]);
+        s = &s[end..];
     }
     out
 }
@@ -772,5 +804,32 @@ mod tests {
         let chunks = chunk(&text, 300);
         assert!(chunks.iter().all(|c| c.chars().count() <= 300));
         assert_eq!(chunks.concat(), text);
+    }
+
+    #[test]
+    fn chunk_splits_a_single_huge_line() {
+        // 900 caractères sans saut de ligne : doit être découpé, sinon Telegram
+        // refuse le message et la réponse est perdue.
+        let text = "é".repeat(900);
+        let chunks = chunk(&text, 300);
+        assert!(chunks.len() >= 3, "{chunks:?}");
+        assert!(chunks.iter().all(|c| c.chars().count() <= 300));
+        assert_eq!(chunks.concat(), text);
+    }
+
+    #[test]
+    fn chunk_never_splits_utf8_sequences() {
+        let text = "aé中🎉".repeat(200);
+        let chunks = chunk(&text, 7);
+        assert!(chunks.iter().all(|c| c.chars().count() <= 7));
+        assert_eq!(chunks.concat(), text);
+    }
+
+    #[test]
+    fn tail_chars_keeps_only_the_end() {
+        assert_eq!(tail_chars("abcdef", 3), "def");
+        assert_eq!(tail_chars("abc", 10), "abc");
+        assert_eq!(tail_chars("aé中🎉", 2), "中🎉");
+        assert_eq!(tail_chars("", 5), "");
     }
 }

@@ -407,6 +407,24 @@ fn existing_document_id(c: &Connection, source: &str) -> Option<i64> {
     .ok()
 }
 
+/// Supprime les chunks d'un document **et** leurs entrées FTS5.
+///
+/// `knowledge_fts` est une table à contenu externe : `DELETE FROM knowledge`
+/// ne la met pas à jour. Sans le `'delete'` explicite, les anciens chunks
+/// restent dans l'index (lignes orphelines masquées par la jointure, mais qui
+/// font grossir la base à chaque ré-ingestion).
+fn delete_document_chunks(c: &Connection, document_id: i64) -> Result<usize> {
+    c.prepare_cached(
+        "INSERT INTO knowledge_fts(knowledge_fts, rowid, sujet, contenu)
+         SELECT 'delete', id, sujet, contenu FROM knowledge WHERE document_id = ?1",
+    )?
+    .execute(params![document_id])?;
+    let n = c
+        .prepare_cached("DELETE FROM knowledge WHERE document_id = ?1")?
+        .execute(params![document_id])?;
+    Ok(n)
+}
+
 /// Résout en masse les `document_id` des sources à ingérer.
 ///
 /// L'ingestion appelait `document_id_for` par fichier, soit deux allers-retours
@@ -1179,12 +1197,15 @@ fn fts_search(c: &Connection, query: &str, limit: usize) -> Result<Vec<Hit>> {
 }
 
 fn like_search(c: &Connection, query: &str, limit: usize) -> Result<Vec<Hit>> {
-    let pat = format!("%{}%", query);
+    // `%`, `_` et `\` sont des métacaractères LIKE : une recherche de « 100 % »
+    // ou « a_b » doit rester littérale (sinon `%` matche tout).
+    let pat = format!("%{}%", escape_like(query));
     let mut stmt = c.prepare(
         "SELECT k.id, k.sujet, k.contenu, d.source
          FROM knowledge k
          JOIN documents d ON d.id = k.document_id
-         WHERE k.contenu LIKE ?1 OR k.sujet LIKE ?1 LIMIT ?2",
+         WHERE k.contenu LIKE ?1 ESCAPE '\\' OR k.sujet LIKE ?1 ESCAPE '\\'
+         LIMIT ?2",
     )?;
     let rows = stmt.query_map(params![pat, limit as i64], |r| {
         Ok(Hit {
@@ -1196,6 +1217,19 @@ fn like_search(c: &Connection, query: &str, limit: usize) -> Result<Vec<Hit>> {
         })
     })?;
     Ok(rows.filter_map(|x| x.ok()).collect())
+}
+
+/// Échappe les métacaractères LIKE pour une recherche littérale
+/// (utilisé avec `ESCAPE '\'`).
+fn escape_like(q: &str) -> String {
+    let mut out = String::with_capacity(q.len());
+    for ch in q.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Recherche hybride FTS5 + vectoriel. `degraded` = pas d'embedder / pas de vecteurs.
@@ -1979,13 +2013,12 @@ pub async fn ingest_dir_with(
                 .ok_or_else(|| anyhow!("document_id manquant pour {}", item.source))?;
             // remplace les entrées précédentes de ce fichier (toute forme de chemin)
             {
-                let mut del = c.prepare_cached("DELETE FROM knowledge WHERE document_id = ?1")?;
-                del.execute(params![document_id])?;
+                delete_document_chunks(&c, document_id)?;
                 // … y compris les anciennes formes non canoniques du même fichier
                 for old in legacy_source_forms(&item.source) {
                     if old != item.source {
                         if let Some(id) = existing_document_id(&c, &old) {
-                            del.execute(params![id])?;
+                            delete_document_chunks(&c, id)?;
                             c.execute("DELETE FROM documents WHERE id = ?1", params![id])?;
                         }
                         c.execute("DELETE FROM ingest_state WHERE source = ?1", params![old])?;
@@ -2113,10 +2146,7 @@ pub async fn add(source: &str, sujet: &str, text: &str, embed: bool) -> Result<(
         let c = open()?;
         c.execute_batch("BEGIN")?;
         let document_id = document_id_for(&c, &source)?;
-        c.execute(
-            "DELETE FROM knowledge WHERE document_id = ?1",
-            params![document_id],
-        )?;
+        delete_document_chunks(&c, document_id)?;
         // Une source ajoutée manuellement ne doit plus être considérée comme
         // « inchangée » par une future ingestion de fichiers.
         c.execute(
@@ -2288,7 +2318,6 @@ fn add_many_on(
         }
     }
 
-    let mut del = c.prepare_cached("DELETE FROM knowledge WHERE document_id = ?1")?;
     let mut del_state = c.prepare_cached("DELETE FROM ingest_state WHERE source = ?1")?;
     let mut stmt_knowledge =
         c.prepare_cached("INSERT INTO knowledge(document_id, sujet, contenu) VALUES (?1, ?2, ?3)")?;
@@ -2313,7 +2342,7 @@ fn add_many_on(
                 id
             }
         };
-        del.execute(params![document_id])?;
+        delete_document_chunks(c, document_id)?;
         del_state.execute(params![source])?;
         let mut count = 0usize;
         for ch in chunks(text, CHUNK_BYTES) {
@@ -2585,6 +2614,59 @@ mod tests {
             params![document_id, sujet, contenu],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn replace_document_removes_its_old_fts_rows() {
+        let c = mem_db();
+        let items = vec![(
+            "s.txt".to_string(),
+            "sujet".to_string(),
+            "premier contenu".to_string(),
+        )];
+        add_many_on(&c, &items, false).unwrap();
+        let before = fts_count(&c);
+        assert_eq!(before, 1);
+        let items2 = vec![(
+            "s.txt".to_string(),
+            "sujet".to_string(),
+            "deuxieme contenu".to_string(),
+        )];
+        add_many_on(&c, &items2, false).unwrap();
+        // Sans le 'delete' FTS, l'ancien chunk restait indexé (2 lignes).
+        assert_eq!(fts_count(&c), 1, "ligne FTS orpheline après remplacement");
+        // Et la recherche ne trouve plus que le nouveau contenu.
+        let hits = fts_search(&c, "deuxieme", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        let old = fts_search(&c, "premier", 10).unwrap();
+        assert!(old.is_empty(), "ancien contenu encore indexé: {old:?}");
+    }
+
+    fn fts_count(c: &Connection) -> i64 {
+        c.query_row("SELECT COUNT(*) FROM knowledge_fts", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn like_search_treats_wildcards_literally() {
+        let c = mem_db();
+        add(&c, "taux", "progression de 100% cette semaine", "a.txt");
+        add(&c, "taux", "progression de 1000 cette semaine", "b.txt");
+        let hits = like_search(&c, "100%", 10).unwrap();
+        assert_eq!(hits.len(), 1, "le % doit être littéral: {hits:?}");
+        assert_eq!(hits[0].source, "a.txt");
+
+        add(&c, "fichier", "nom a_b exact", "c.txt");
+        add(&c, "fichier", "nom axb approximatif", "d.txt");
+        let hits = like_search(&c, "a_b", 10).unwrap();
+        assert_eq!(hits.len(), 1, "le _ doit être littéral: {hits:?}");
+        assert_eq!(hits[0].source, "c.txt");
+    }
+
+    #[test]
+    fn escape_like_handles_backslash() {
+        assert_eq!(escape_like("a%b_c\\d"), "a\\%b\\_c\\\\d");
+        assert_eq!(escape_like("simple"), "simple");
     }
 
     #[test]
