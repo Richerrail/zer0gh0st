@@ -6660,6 +6660,20 @@ fn fmt_time(secs: u64) -> String {
 }
 
 /// Pop-up de gestion des sessions (F6).
+/// Fenêtre visible du popup Chats : ne rend que les lignes affichables.
+fn chat_window(total: usize, selected: usize, height: usize) -> (usize, usize) {
+    if total == 0 || height == 0 {
+        return (0, 0);
+    }
+    let selected = selected.min(total - 1);
+    let start = if total <= height {
+        0
+    } else {
+        selected.saturating_sub(height / 2).min(total - height)
+    };
+    (start, (start + height).min(total))
+}
+
 fn draw_chats_popup(f: &mut Frame, area: Rect, app: &App) {
     let Some((files, selected)) = &app.chats_popup else {
         return;
@@ -6673,7 +6687,11 @@ fn draw_chats_popup(f: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(theme::dim()),
         )));
     } else {
-        for (i, p) in files.iter().enumerate() {
+        // Ne rendre que la fenêtre visible : l'ancienne version construisait
+        // une ligne par session à chaque frame, même hors écran.
+        let inner_h = rect.height.saturating_sub(2) as usize;
+        let (start, end) = chat_window(files.len(), *selected, inner_h);
+        for (i, p) in files.iter().enumerate().skip(start).take(end - start) {
             let name = p
                 .file_name()
                 .unwrap_or_default()
@@ -9102,5 +9120,21 @@ mod tests {
                 s.len()
             );
         }
+    }
+
+    #[test]
+    fn chat_window_garde_la_selection_visible() {
+        assert_eq!(super::chat_window(0, 0, 20), (0, 0));
+        assert_eq!(super::chat_window(10, 5, 20), (0, 10));
+
+        let (s, e) = super::chat_window(1000, 500, 20);
+        assert!(s <= 500 && 500 < e);
+        assert_eq!(e - s, 20);
+
+        let (s, e) = super::chat_window(1000, 999, 20);
+        assert_eq!(e, 1000);
+        assert_eq!(e - s, 20);
+
+        assert_eq!(super::chat_window(1000, 0, 20), (0, 20));
     }
 }
