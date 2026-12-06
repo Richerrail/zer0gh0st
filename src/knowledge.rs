@@ -668,6 +668,11 @@ fn chunks(text: &str, max: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     for ch in text.chars() {
+        // `U+FEFF` (BOM / zero-width no-break space) fait planter l'endpoint
+        // d'embedding de `llama-server` (HTTP 500). On le retire partout.
+        if ch == '\u{feff}' {
+            continue;
+        }
         if cur.len() + ch.len_utf8() > max && !cur.is_empty() {
             out.push(std::mem::take(&mut cur));
         }
@@ -1633,11 +1638,16 @@ struct PreparedFile {
 /// fichier est simplement ignoré, comme avant.
 fn prepare_file(path: &Path, source: String, mtime: i64, size: i64) -> Option<PreparedFile> {
     let text = std::fs::read_to_string(path).ok()?;
+    // Un BOM en tête (UTF-8, écrit par PowerShell `Set-Content -Encoding UTF8`)
+    // fait échouer `llama-server` : `invalid unordered_map<K, T> key`, HTTP 500.
+    // On le retire ici pour que le chunk reste embeddable. Emprunt : aucune
+    // copie du fichier quand il n'y a pas de BOM (cas courant).
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let sujet = path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
-    let parts: Vec<String> = chunks(&text, CHUNK_BYTES)
+    let parts: Vec<String> = chunks(text, CHUNK_BYTES)
         .into_iter()
         .filter(|ch| !ch.trim().is_empty())
         .collect();
