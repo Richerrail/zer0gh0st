@@ -205,7 +205,7 @@ Détail complet du modèle de menace : [`SAFETY.md`](./SAFETY.md).
 | **Rôles** | `main/code/reasoning/writing/vision/fast/utility/review`, sélection auto par catégorie · `/role off` = un seul modèle, sans bascule |
 | **Mémoire** | store JSONL, recherche sémantique optionnelle, **enveloppe d'honnêteté** |
 | **Connaissance** | base **SQLite + FTS5** (hybride **si** un embedder est configuré, sinon FTS5 seul), **injection auto** dans le prompt (+ `knowledge_search`/`knowledge_add`/`knowledge_delete`) |
-| **Catalogue d'APIs** | `/apis <besoin>` — 2 000+ APIs publiques (source community, **datée**), avec colonne « clé requise » et filtre `keyless` |
+| **Catalogue d'APIs** | `/apis <besoin>` — catalogue public-apis (source communautaire, **datée**), avec colonne « clé requise » et filtre `keyless` |
 | **Zero-chan** | assistante vocale **intégrée à la TUI** : bloc d'état à droite du banner + boutons `0chan`/`micro` à droite de la saisie. **Réutilise le chat et l'input de l'agent**. STT = Whisper local. |
 | **Sorties d'outils** | repliées à **3 lignes**, dépliage **par bloc** (clic droit) ou `Ctrl+O` (dernier) ; appels d'outils résumés sur une ligne |
 | **Vision** | `/img <fichier>` (TUI) et `--img` (CLI) : l'image part en **content-parts** vers un modèle multimodal ; **jamais persistée** dans l'historique |
@@ -213,7 +213,7 @@ Détail complet du modèle de menace : [`SAFETY.md`](./SAFETY.md).
 | **Telegram** | bot à distance : `/telegram on\|off` dans la TUI ; chat, **vocal** (Whisper), **fichiers**, `/progress`, `/exec on\|off`, `/shutdown`. **Long polling** (aucune exposition réseau). |
 | **Historique** | **conversation persistée** (JSONL) ; au démarrage = **nouvelle conversation** (l'ancienne est archivée, `--resume` pour reprendre) ; `/history`, `/new` ; **F6** liste/recharge les sessions |
 | **Sélection** | clic + glisser dans le chat/saisie → surbrillance + **copie presse-papier** auto |
-| **Contexte** | compaction automatique (~4000 tokens) via le rôle `utility` |
+| **Contexte** | compaction automatique : budget = max(60 % du contexte, 4 000 tokens), via le rôle `utility` |
 | **Tâches** | liste Markdown `.zer0/tasks.md`, `claim/done`, boucle `/work` par sous-agent ; **porte d'honnêteté** : `done` refusé si un livrable mentionné est absent ou vide |
 | **Sous-agents** | `/ask`, `/review`, `/jev` en contexte isolé |
 | **0box** | débat code → reasoning → MAIN : MAIN **synthétise en texte** ; il n'ouvre les outils d'écriture que si le sujet demande explicitement un livrable |
@@ -594,8 +594,9 @@ zer0 select "Écris une fonction Rust"      # recommande un modèle :free
 ### Catalogue d'APIs publiques
 
 Le dépôt [public-apis/public-apis](https://github.com/public-apis/public-apis)
-(MIT) recense 2 000+ APIs gratuites. Un script l'importe dans une **table
-structurée** (recherche par nom/description/catégorie, colonne « clé requise ») :
+(MIT) recense un large catalogue d'APIs gratuites. Un script l'importe dans une
+**table structurée** (recherche par nom/description/catégorie, colonne « clé
+requise ») :
 
 ```bash
 ./scripts/kb-import-public-apis.sh          # importe (réf épinglée, date conservée)
