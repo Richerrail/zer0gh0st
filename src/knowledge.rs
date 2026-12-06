@@ -458,24 +458,26 @@ fn chunk_hash(text: &str) -> String {
 
 /// Vecteur en cache pour ce chunk et cet embedder, s'il existe.
 fn embedding_cache_get(c: &Connection, hash: &str, embedder: &str) -> Option<Vec<f32>> {
-    c.query_row(
-        "SELECT vector FROM embedding_cache WHERE hash = ?1 AND embedder = ?2",
-        params![hash, embedder],
-        |r| r.get::<_, Vec<u8>>(0),
-    )
-    .optional()
-    .ok()
-    .flatten()
-    .map(|blob| blob_to_f32(&blob))
+    // Instruction répétée une fois par chunk : `prepare_cached` évite de la
+    // recompiler à chaque appel (cache LRU borné par rusqlite, 16 entrées).
+    let mut stmt = c
+        .prepare_cached("SELECT vector FROM embedding_cache WHERE hash = ?1 AND embedder = ?2")
+        .ok()?;
+    stmt.query_row(params![hash, embedder], |r| r.get::<_, Vec<u8>>(0))
+        .optional()
+        .ok()
+        .flatten()
+        .map(|blob| blob_to_f32(&blob))
 }
 
 /// Mémorise un vecteur calculé. Best effort : le cache ne doit pas faire
 /// échouer une ingestion.
 fn embedding_cache_put(c: &Connection, hash: &str, embedder: &str, vector: &[f32]) {
-    let _ = c.execute(
+    if let Ok(mut stmt) = c.prepare_cached(
         "INSERT OR REPLACE INTO embedding_cache(hash, embedder, vector) VALUES (?1, ?2, ?3)",
-        params![hash, embedder, f32_to_blob(vector)],
-    );
+    ) {
+        let _ = stmt.execute(params![hash, embedder, f32_to_blob(vector)]);
+    }
 }
 
 // --------------------------------------------------------------------- search
@@ -1279,34 +1281,35 @@ async fn repair_failed_embeddings(
     for batch in failed_ids.chunks(budget) {
         let mut ids = Vec::with_capacity(batch.len());
         let mut texts = Vec::with_capacity(batch.len());
-        for id in batch {
-            if let Ok(text) = c.query_row(
-                "SELECT contenu FROM knowledge WHERE id = ?1",
-                params![id],
-                |r| r.get::<_, String>(0),
-            ) {
-                ids.push(*id);
-                texts.push(text);
+        {
+            let mut stmt = c.prepare_cached("SELECT contenu FROM knowledge WHERE id = ?1")?;
+            for id in batch {
+                if let Ok(text) = stmt.query_row(params![id], |r| r.get::<_, String>(0)) {
+                    ids.push(*id);
+                    texts.push(text);
+                }
             }
         }
         let vectors = embeddings_with_cache(c, &texts, embedder).await;
-        for (id, result) in ids.iter().zip(vectors) {
-            match result {
-                Some(Ok(vector)) => {
-                    c.execute(
-                        "INSERT OR REPLACE INTO embeddings(knowledge_id, embedder, vector) VALUES (?1, ?2, ?3)",
-                        params![id, embedder, f32_to_blob(&vector)],
-                    )?;
-                    report.embedded += 1;
-                }
-                Some(Err(e)) => {
-                    still_failed += 1;
-                    if report.first_error.is_none() {
-                        report.first_error = Some(e);
+        {
+            let mut stmt = c.prepare_cached(
+                "INSERT OR REPLACE INTO embeddings(knowledge_id, embedder, vector) VALUES (?1, ?2, ?3)",
+            )?;
+            for (id, result) in ids.iter().zip(vectors) {
+                match result {
+                    Some(Ok(vector)) => {
+                        stmt.execute(params![id, embedder, f32_to_blob(&vector)])?;
+                        report.embedded += 1;
                     }
-                }
-                None => {
-                    still_failed += 1;
+                    Some(Err(e)) => {
+                        still_failed += 1;
+                        if report.first_error.is_none() {
+                            report.first_error = Some(e);
+                        }
+                    }
+                    None => {
+                        still_failed += 1;
+                    }
                 }
             }
         }
@@ -1342,26 +1345,26 @@ async fn flush_wave(
     } else {
         vec![None; wave.len()]
     };
+    // Instructions exécutées une fois par chunk : on les prépare une seule fois
+    // par vague. `prepare_cached` les garde aussi d'une vague à l'autre.
+    let mut stmt_knowledge =
+        c.prepare_cached("INSERT INTO knowledge(sujet, contenu, source) VALUES (?1, ?2, ?3)")?;
+    let mut stmt_fts =
+        c.prepare_cached("INSERT INTO knowledge_fts(rowid, sujet, contenu) VALUES (?1, ?2, ?3)")?;
+    let mut stmt_emb = c.prepare_cached(
+        "INSERT OR REPLACE INTO embeddings(knowledge_id, embedder, vector) VALUES (?1, ?2, ?3)",
+    )?;
     for (idx, item) in wave.iter().enumerate() {
-        c.execute(
-            "INSERT INTO knowledge(sujet, contenu, source) VALUES (?1, ?2, ?3)",
-            params![&item.sujet, &item.text, &item.source],
-        )?;
+        stmt_knowledge.execute(params![&item.sujet, &item.text, &item.source])?;
         let id = c.last_insert_rowid();
-        c.execute(
-            "INSERT INTO knowledge_fts(rowid, sujet, contenu) VALUES (?1, ?2, ?3)",
-            params![id, &item.sujet, &item.text],
-        )?;
+        stmt_fts.execute(params![id, &item.sujet, &item.text])?;
         if let Some(emb) = embedder {
             // Ne JAMAIS avaler l'erreur : un chunk sans vecteur doit être
             // compté et signalé (constat : 249 chunks, 32 vecteurs, succès
             // affiché). Le chunk reste indexé en FTS5, ce n'est pas fatal.
             match vectors[idx].as_ref() {
                 Some(Ok(v)) => {
-                    c.execute(
-                        "INSERT OR REPLACE INTO embeddings(knowledge_id, embedder, vector) VALUES (?1, ?2, ?3)",
-                        params![id, emb, f32_to_blob(v)],
-                    )?;
+                    stmt_emb.execute(params![id, emb, f32_to_blob(v)])?;
                     report.embedded += 1;
                 }
                 Some(Err(e)) => {
@@ -1436,11 +1439,14 @@ pub async fn ingest_dir_with(
         };
         let source = canonical_source(&f.to_string_lossy());
         // remplace les entrées précédentes de ce fichier (toute forme de chemin)
-        c.execute("DELETE FROM knowledge WHERE source = ?1", params![source])?;
-        // … y compris les anciennes formes non canoniques du même fichier
-        for old in legacy_source_forms(&source) {
-            if old != source {
-                c.execute("DELETE FROM knowledge WHERE source = ?1", params![old])?;
+        {
+            let mut del = c.prepare_cached("DELETE FROM knowledge WHERE source = ?1")?;
+            del.execute(params![source])?;
+            // … y compris les anciennes formes non canoniques du même fichier
+            for old in legacy_source_forms(&source) {
+                if old != source {
+                    del.execute(params![old])?;
+                }
             }
         }
 
@@ -1541,22 +1547,20 @@ pub async fn add(source: &str, sujet: &str, text: &str, embed: bool) -> Result<(
         let c = open()?;
         c.execute_batch("BEGIN")?;
         c.execute("DELETE FROM knowledge WHERE source = ?1", params![source])?;
+        let mut stmt_knowledge =
+            c.prepare_cached("INSERT INTO knowledge(sujet, contenu, source) VALUES (?1, ?2, ?3)")?;
+        let mut stmt_fts = c.prepare_cached(
+            "INSERT INTO knowledge_fts(rowid, sujet, contenu) VALUES (?1, ?2, ?3)",
+        )?;
+        let mut stmt_emb = c.prepare_cached(
+            "INSERT OR REPLACE INTO embeddings(knowledge_id, embedder, vector) VALUES (?1, ?2, ?3)",
+        )?;
         for (i, ch) in parts.iter().enumerate() {
-            c.execute(
-                "INSERT INTO knowledge(sujet, contenu, source) VALUES (?1, ?2, ?3)",
-                params![sujet, ch, source],
-            )?;
+            stmt_knowledge.execute(params![sujet, ch, source])?;
             let id = c.last_insert_rowid();
-            c.execute(
-                "INSERT INTO knowledge_fts(rowid, sujet, contenu) VALUES (?1, ?2, ?3)",
-                params![id, sujet, ch],
-            )?;
+            stmt_fts.execute(params![id, sujet, ch])?;
             if let (Some(e), Some(v)) = (&embedder, vectors.get(i).and_then(|v| v.as_ref())) {
-                c.execute(
-                    "INSERT OR REPLACE INTO embeddings(knowledge_id, embedder, vector) \
-                     VALUES (?1, ?2, ?3)",
-                    params![id, e, f32_to_blob(v)],
-                )?;
+                stmt_emb.execute(params![id, e, f32_to_blob(v)])?;
             }
         }
         prune_orphans_on(&c)?;
