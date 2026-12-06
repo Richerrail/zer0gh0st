@@ -7,7 +7,8 @@
 
 use anyhow::{anyhow, Result};
 use futures_util::StreamExt;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
+use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -371,6 +372,12 @@ fn init(c: &Connection) -> Result<()> {
              knowledge_id INTEGER PRIMARY KEY,
              embedder     TEXT NOT NULL,
              vector       BLOB NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS embedding_cache(
+             hash     TEXT NOT NULL,
+             embedder TEXT NOT NULL,
+             vector   BLOB NOT NULL,
+             PRIMARY KEY(hash, embedder)
          );",
     )?;
     // FTS5 (contenu externe = table knowledge).
@@ -427,6 +434,43 @@ fn f32_to_blob(v: &[f32]) -> Vec<u8> {
         b.extend_from_slice(&f.to_le_bytes());
     }
     b
+}
+
+fn blob_to_f32(b: &[u8]) -> Vec<f32> {
+    b.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect()
+}
+
+/// Clé stable de cache : SHA-256 du texte du chunk.
+fn chunk_hash(text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+/// Vecteur en cache pour ce chunk et cet embedder, s'il existe.
+fn embedding_cache_get(c: &Connection, hash: &str, embedder: &str) -> Option<Vec<f32>> {
+    c.query_row(
+        "SELECT vector FROM embedding_cache WHERE hash = ?1 AND embedder = ?2",
+        params![hash, embedder],
+        |r| r.get::<_, Vec<u8>>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .map(|blob| blob_to_f32(&blob))
+}
+
+/// Mémorise un vecteur calculé. Best effort : le cache ne doit pas faire
+/// échouer une ingestion.
+fn embedding_cache_put(c: &Connection, hash: &str, embedder: &str, vector: &[f32]) {
+    let _ = c.execute(
+        "INSERT OR REPLACE INTO embedding_cache(hash, embedder, vector) VALUES (?1, ?2, ?3)",
+        params![hash, embedder, f32_to_blob(vector)],
+    );
 }
 
 // --------------------------------------------------------------------- search
@@ -1200,12 +1244,28 @@ async fn flush_wave(
     if wave.is_empty() {
         return Ok(());
     }
-    let texts: Vec<String> = wave.iter().map(|w| w.text.clone()).collect();
-    let embeddings = if embedder.is_some() {
-        embed_chunks(&texts).await
-    } else {
-        Vec::new()
-    };
+    let mut vectors: Vec<Option<EmbedResult>> = vec![None; wave.len()];
+    if let Some(emb) = embedder {
+        let mut misses: Vec<(usize, String, String)> = Vec::new();
+        for (idx, item) in wave.iter().enumerate() {
+            let hash = chunk_hash(&item.text);
+            if let Some(vector) = embedding_cache_get(c, &hash, emb) {
+                vectors[idx] = Some(Ok(vector));
+            } else {
+                misses.push((idx, hash, item.text.clone()));
+            }
+        }
+        if !misses.is_empty() {
+            let texts: Vec<String> = misses.iter().map(|(_, _, text)| text.clone()).collect();
+            let results = embed_chunks(&texts).await;
+            for ((idx, hash, _), result) in misses.into_iter().zip(results) {
+                if let Ok(vector) = &result {
+                    embedding_cache_put(c, &hash, emb, vector);
+                }
+                vectors[idx] = Some(result);
+            }
+        }
+    }
     for (idx, item) in wave.iter().enumerate() {
         c.execute(
             "INSERT INTO knowledge(sujet, contenu, source) VALUES (?1, ?2, ?3)",
@@ -1220,18 +1280,24 @@ async fn flush_wave(
             // Ne JAMAIS avaler l'erreur : un chunk sans vecteur doit être
             // compté et signalé (constat : 249 chunks, 32 vecteurs, succès
             // affiché). Le chunk reste indexé en FTS5, ce n'est pas fatal.
-            match &embeddings[idx] {
-                Ok(v) => {
+            match vectors[idx].as_ref() {
+                Some(Ok(v)) => {
                     c.execute(
                         "INSERT OR REPLACE INTO embeddings(knowledge_id, embedder, vector) VALUES (?1, ?2, ?3)",
                         params![id, emb, f32_to_blob(v)],
                     )?;
                     report.embedded += 1;
                 }
-                Err(e) => {
+                Some(Err(e)) => {
                     report.embed_failed += 1;
                     if report.first_error.is_none() {
                         report.first_error = Some(e.clone());
+                    }
+                }
+                None => {
+                    report.embed_failed += 1;
+                    if report.first_error.is_none() {
+                        report.first_error = Some("embedding manquant".into());
                     }
                 }
             }
@@ -1609,6 +1675,20 @@ mod tests {
             params![sujet, contenu, source],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn embedding_cache_round_trips() {
+        let c = mem_db();
+        let hash = chunk_hash("bonjour le monde");
+        assert!(embedding_cache_get(&c, &hash, "mock/model").is_none());
+        embedding_cache_put(&c, &hash, "mock/model", &[1.0, 2.5, -3.0]);
+        assert_eq!(
+            embedding_cache_get(&c, &hash, "mock/model"),
+            Some(vec![1.0, 2.5, -3.0])
+        );
+        // Un autre embedder ne doit pas réutiliser ce vecteur.
+        assert!(embedding_cache_get(&c, &hash, "autre/modele").is_none());
     }
 
     #[test]
