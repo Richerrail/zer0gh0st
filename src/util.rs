@@ -98,9 +98,12 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
     {
         // NEON est le jeu de base d'AArch64 : pas de détection à l'exécution.
         // SAFETY: intrinsics NEON disponibles sur toutes les cibles aarch64.
-        return unsafe { cosine_neon(a, b) };
+        unsafe { cosine_neon(a, b) }
     }
-    cosine_portable(a, b)
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        cosine_portable(a, b)
+    }
 }
 
 #[cfg(target_arch = "x86_64")]

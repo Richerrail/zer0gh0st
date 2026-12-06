@@ -19,7 +19,7 @@ pub fn restrict_permissions(path: &Path, is_dir: bool) -> std::io::Result<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = if is_dir { 0o700 } else { 0o600 };
-        return std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
     }
 
     #[cfg(windows)]
