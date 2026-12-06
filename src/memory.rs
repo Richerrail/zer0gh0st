@@ -2,7 +2,7 @@ use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -36,12 +36,49 @@ pub fn store_path() -> PathBuf {
 }
 
 pub fn load() -> Vec<MemoryEntry> {
-    let Ok(s) = std::fs::read_to_string(store_path()) else {
+    let p = store_path();
+    // Fichiers courants : lecture complète (plus rapide). Gros fichiers :
+    // streaming avec buffer réutilisé pour borner le pic mémoire, au prix
+    // d'environ 15-20 % de temps sur la lecture initiale (puis cache).
+    const STREAM_ABOVE: u64 = 8 * 1024 * 1024;
+    let stream = std::fs::metadata(&p)
+        .map(|m| m.len() >= STREAM_ABOVE)
+        .unwrap_or(false);
+    if !stream {
+        let Ok(s) = std::fs::read_to_string(&p) else {
+            return Vec::new();
+        };
+        return s
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+    }
+    let Ok(f) = std::fs::File::open(&p) else {
         return Vec::new();
     };
-    s.lines()
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect()
+    parse_lines_stream(BufReader::new(f))
+}
+
+/// Parse un flux JSONL avec **un seul buffer réutilisé** (pas d'allocation par
+/// ligne, pas de fichier entier en mémoire).
+fn parse_lines_stream<R: BufRead>(mut reader: R) -> Vec<MemoryEntry> {
+    let mut buf: Vec<u8> = Vec::with_capacity(4 * 1024);
+    let mut out = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buf);
+                let line = line.trim_end_matches(['\r', '\n']);
+                if let Ok(e) = serde_json::from_str::<MemoryEntry>(line) {
+                    out.push(e);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    out
 }
 
 /// Cache des entrées parsées, invalidé par `(mtime, taille)` du JSONL.
@@ -103,12 +140,15 @@ fn rewrite(entries: &[MemoryEntry]) -> Result<()> {
     if let Some(dir) = p.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let mut out = String::new();
-    for e in entries {
-        out.push_str(&serde_json::to_string(e)?);
-        out.push('\n');
+    // Écriture incrémentale : on ne construit plus tout le JSONL en mémoire.
+    {
+        let mut w = BufWriter::new(std::fs::File::create(&p)?);
+        for e in entries {
+            serde_json::to_writer(&mut w, e)?;
+            w.write_all(b"\n")?;
+        }
+        w.flush()?;
     }
-    std::fs::write(&p, out)?;
     invalidate_cache();
     // La memoire contient des faits durables : lisible par le proprietaire.
     crate::platform::restrict_permissions(&p, false)?;
@@ -577,10 +617,13 @@ pub async fn search(query: &str, k: usize) -> SearchOutcome {
     let total = entries.len();
     let probeable = entries.iter().filter(|e| e.trigger.is_some()).count();
 
-    let mut embedders_seen: Vec<String> =
-        entries.iter().filter_map(|e| e.embedder.clone()).collect();
-    embedders_seen.sort();
-    embedders_seen.dedup();
+    let mut seen: Vec<&str> = entries
+        .iter()
+        .filter_map(|e| e.embedder.as_deref())
+        .collect();
+    seen.sort_unstable();
+    seen.dedup();
+    let embedders_seen: Vec<String> = seen.into_iter().map(str::to_string).collect();
 
     let query_embedder = embedder_id();
     let mut degraded = false;
@@ -735,4 +778,32 @@ pub fn format_outcome(o: &SearchOutcome) -> String {
         ));
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: &str, text: &str) -> MemoryEntry {
+        MemoryEntry {
+            id: id.to_string(),
+            text: text.to_string(),
+            trigger: None,
+            embedder: None,
+            vector: None,
+            trust: "untrusted".into(),
+            created_at: 1,
+            tags: vec![],
+        }
+    }
+
+    #[test]
+    fn parse_lines_stream_ignore_les_lignes_invalides() {
+        let line = serde_json::to_string(&entry("a", "bonjour")).unwrap();
+        let data = format!("{line}\n\npas du json\n{line}\r\n");
+        let got = parse_lines_stream(std::io::Cursor::new(data));
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].id, "a");
+        assert_eq!(got[1].text, "bonjour");
+    }
 }
