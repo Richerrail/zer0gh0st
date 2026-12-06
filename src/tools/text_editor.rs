@@ -309,8 +309,12 @@ fn fuzzy_replace(content: &str, old: &str, new: &str) -> Fuzzy {
             // Reconstruit en préservant la présence/absence de newline final.
             let had_trailing = content.ends_with('\n');
             let mut out: Vec<String> = content_lines[..s].iter().map(|l| l.to_string()).collect();
-            for l in new.split('\n') {
-                out.push(l.to_string());
+            if !new.is_empty() {
+                // Un `new` terminé par `\n` ne doit pas ajouter une ligne vide.
+                let body = new.strip_suffix('\n').unwrap_or(new);
+                for l in body.split('\n') {
+                    out.push(l.to_string());
+                }
             }
             out.extend(content_lines[e..].iter().map(|l| l.to_string()));
             let mut joined = out.join("\n");
@@ -481,6 +485,26 @@ mod tests {
         let c = fs::read_to_string(&p).unwrap();
         assert!(c.contains("let x = 9;"));
         let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn fuzzy_replace_does_not_add_blank_line_for_trailing_newline() {
+        let content = "x\n  hello\n  world\ny\n";
+        let out = match fuzzy_replace(content, "hello\nworld", "replaced\n") {
+            Fuzzy::One(s) => s,
+            _ => panic!("attendu : un remplacement"),
+        };
+        assert_eq!(out, "x\nreplaced\ny\n");
+    }
+
+    #[test]
+    fn fuzzy_replace_empty_new_deletes_the_block() {
+        let content = "x\n  hello\n  world\ny\n";
+        let out = match fuzzy_replace(content, "hello\nworld", "") {
+            Fuzzy::One(s) => s,
+            _ => panic!("attendu : un remplacement"),
+        };
+        assert_eq!(out, "x\ny\n");
     }
 
     #[test]

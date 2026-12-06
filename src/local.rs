@@ -321,8 +321,11 @@ fn proc_starttime(pid: u32) -> Option<u64> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn proc_starttime(_pid: u32) -> Option<u64> {
-    None
+fn proc_starttime(pid: u32) -> Option<u64> {
+    // Windows/macOS : heure de démarrage (epoch) via sysinfo.
+    let sys = sysinfo::System::new_all();
+    sys.process(sysinfo::Pid::from_u32(pid))
+        .map(|p| p.start_time())
 }
 
 /// Nom du processus (`/proc/<pid>/comm` sous Linux). `None` si mort.
@@ -371,18 +374,21 @@ fn is_owned_llama(pid: &OwnedPid) -> bool {
     }
     #[cfg(not(unix))]
     {
-        // Windows : vérifier que le PID existe **et** que son nom est bien un
-        // serveur llama. Sinon, un PID réutilisé par un autre programme pouvait
-        // être tué par `stop_if_owned` (fichier PID périmé).
+        // Windows : vérifier que le PID existe, que son nom est bien un serveur
+        // llama, et — si le fichier PID contient une heure de démarrage — que
+        // c'est le même processus (pas un PID réutilisé).
         let sys = sysinfo::System::new_all();
         let Some(proc_) = sys.process(sysinfo::Pid::from_u32(pid.pid)) else {
             return false;
         };
-        proc_
-            .name()
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .contains("llama")
+        let name = proc_.name().to_string_lossy().to_ascii_lowercase();
+        if !name.contains("llama") {
+            return false;
+        }
+        if let Some(expected) = pid.starttime {
+            return proc_.start_time() == expected;
+        }
+        true
     }
 }
 
