@@ -135,6 +135,12 @@ fn load_cached() -> Arc<Vec<MemoryEntry>> {
     entries
 }
 
+/// Entrées partagées via le cache. Lecture seule : le `Arc` évite de reparser
+/// le JSONL et partage la même copie entre appelants.
+pub fn cached_entries() -> Arc<Vec<MemoryEntry>> {
+    load_cached()
+}
+
 fn rewrite(entries: &[MemoryEntry]) -> Result<()> {
     let p = store_path();
     if let Some(dir) = p.parent() {

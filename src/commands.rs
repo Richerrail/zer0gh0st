@@ -1348,7 +1348,7 @@ pub fn kb_log(n: usize) -> Vec<String> {
 
 /// Liste les entrées (les plus récentes d'abord) + l'état de l'embedder.
 pub fn memory_list(limit: usize) -> Vec<String> {
-    let entries = crate::memory::load();
+    let entries = crate::memory::cached_entries();
     let n = limit.clamp(1, 500);
     let mut out = vec![format!(
         "Mémoire: {} entrée(s) — {}",
@@ -1379,7 +1379,7 @@ pub fn memory_list(limit: usize) -> Vec<String> {
 }
 
 pub fn memory_stats() -> Vec<String> {
-    let entries = crate::memory::load();
+    let entries = crate::memory::cached_entries();
     let probeable = entries.iter().filter(|e| e.trigger.is_some()).count();
     let embedded = entries.iter().filter(|e| e.vector.is_some()).count();
     vec![
