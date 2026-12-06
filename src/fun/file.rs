@@ -39,6 +39,37 @@ pub struct FileExplorer {
     status: Option<(String, Instant, bool)>,
 }
 
+/// Lit les métadonnées de plusieurs entrées en parallèle.
+///
+/// Sous Windows, un `stat` coûte cher (mesuré ~40 µs) : pour un dossier de
+/// plusieurs milliers d'entrées, la collecte séquentielle domine le chargement.
+/// On lit par tranches, en conservant l'ordre d'origine.
+fn metadata_entries(raw: &[(String, PathBuf)]) -> Vec<Option<(bool, u64)>> {
+    const MIN_PARALLEL: usize = 256;
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8);
+    let mut metas: Vec<Option<(bool, u64)>> = vec![None; raw.len()];
+    if raw.len() < MIN_PARALLEL || workers <= 1 {
+        for (slot, (_, p)) in metas.iter_mut().zip(raw) {
+            *slot = std::fs::metadata(p).ok().map(|m| (m.is_dir(), m.len()));
+        }
+        return metas;
+    }
+    let per = raw.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        for (out, part) in metas.chunks_mut(per).zip(raw.chunks(per)) {
+            scope.spawn(move || {
+                for (slot, (_, p)) in out.iter_mut().zip(part) {
+                    *slot = std::fs::metadata(p).ok().map(|m| (m.is_dir(), m.len()));
+                }
+            });
+        }
+    });
+    metas
+}
+
 /// Tri de l'explorateur, avec la clé minuscule **précalculée**.
 ///
 /// L'ancien comparateur appelait `name.to_lowercase()` deux fois par
@@ -108,22 +139,28 @@ impl FileExplorer {
                 up: true,
             });
         }
+        // 1) lire les noms, 2) métadonnées en parallèle, 3) tri.
+        let mut raw: Vec<(String, PathBuf)> = Vec::new();
         if let Ok(rd) = std::fs::read_dir(&self.cwd) {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
                 if !self.show_hidden && name.starts_with('.') {
                     continue;
                 }
-                let path = e.path();
-                let md = e.metadata().ok();
-                out.push(Entry {
-                    name,
-                    path,
-                    is_dir: md.as_ref().map(|m| m.is_dir()).unwrap_or(false),
-                    size: md.map(|m| m.len()).unwrap_or(0),
-                    up: false,
-                });
+                raw.push((name, e.path()));
             }
+        }
+        let metas = metadata_entries(&raw);
+        out.reserve(raw.len());
+        for ((name, path), meta) in raw.into_iter().zip(metas) {
+            let (is_dir, size) = meta.unwrap_or((false, 0));
+            out.push(Entry {
+                name,
+                path,
+                is_dir,
+                size,
+                up: false,
+            });
         }
         self.entries = sort_entries(out);
         self.sel = self.sel.min(self.entries.len().saturating_sub(1));
@@ -587,5 +624,25 @@ mod width_tests {
         let sorted = sort_entries(v);
         let names: Vec<&str> = sorted.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["..", "beta", "Alpha", "zeta"]);
+    }
+
+    #[test]
+    fn metadata_parallel_matches_serial() {
+        let dir = std::env::temp_dir().join(format!("zer0-0file-meta-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sous-dossier")).unwrap();
+        for i in 0..300 {
+            std::fs::write(dir.join(format!("f_{i:03}.txt")), b"x").unwrap();
+        }
+        let mut raw: Vec<(String, PathBuf)> = Vec::new();
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            raw.push((e.file_name().to_string_lossy().to_string(), e.path()));
+        }
+        let serial: Vec<Option<(bool, u64)>> = raw
+            .iter()
+            .map(|(_, p)| std::fs::metadata(p).ok().map(|m| (m.is_dir(), m.len())))
+            .collect();
+        let parallel = metadata_entries(&raw);
+        assert_eq!(serial, parallel);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
