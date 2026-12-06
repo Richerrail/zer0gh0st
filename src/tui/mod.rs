@@ -715,8 +715,23 @@ async fn event_loop(
         // dessiner. Sans ça, chaque `UiEvent::Token` déclenchait un rendu complet
         // de la conversation (re-wrap + re-parse markdown de tous les messages),
         // soit O(conversation) par token.
-        while let Ok(ev) = ui_rx.try_recv() {
-            apply_ui(ev, app, ui_tx);
+        // Budget borne : la boucle doit ceder la main. Un flux de Tokens peut
+        // produire plus vite que la consommation ; sans borne, ce `while` ne
+        // se vide jamais et le `select!` en dessous n'est plus atteint. La TUI
+        // se fige entierement : plus de clavier, plus de ticker, plus de rendu.
+        let coalesce_until = std::time::Instant::now() + Duration::from_millis(4);
+        let mut coalesced = 0usize;
+        while coalesced < 512 {
+            match ui_rx.try_recv() {
+                Ok(ev) => {
+                    apply_ui(ev, app, ui_tx);
+                    coalesced += 1;
+                }
+                Err(_) => break,
+            }
+            if std::time::Instant::now() >= coalesce_until {
+                break;
+            }
         }
 
         // Rendu incrémental (brief §5) : ne dessine que si l'état a changé
@@ -7180,7 +7195,9 @@ fn draw_input(f: &mut Frame, area: Rect, app: &App) {
     }
     f.render_widget(Paragraph::new(lines), area);
 
-    if !app.streaming && area.height > 0 {
+    // Le curseur reste visible pendant une generation : l'utilisateur doit
+    // pouvoir ecrire et voir ou il en est sans attendre la fin du tour.
+    if area.height > 0 {
         let row = crow.saturating_sub(start) as u16;
         let x = (area.x + pad as u16 + ccol as u16).min(area.x + area.width.saturating_sub(1));
         let y = area.y + row;
