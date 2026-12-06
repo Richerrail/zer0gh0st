@@ -8151,9 +8151,10 @@ fn estimate_tokens(app: &App) -> usize {
 
 /// Taille maximale du texte live (stream/raisonnement) rendu par frame.
 /// Le buffer complet est conservé pour la persistance et le message final.
-/// 128 Kio : au-delà, le début du stream est masqué à l'écran (le texte reste
-/// intégralement dans `streaming_text` et dans le message final).
-const LIVE_RENDER_BYTES: usize = 128 * 1024;
+/// On rend **tout** le stream autorisé (`STREAM_CAP`) : sinon, au-delà du
+/// plafond, le début de la réponse était remplacé à l'écran par « début du
+/// stream masqué », ce qui donnait l'impression que le chat s'effaçait.
+const LIVE_RENDER_BYTES: usize = STREAM_CAP;
 
 /// Dernier segment UTF-8 de `s` ne dépassant pas `max` octets.
 fn text_tail(s: &str, max: usize) -> &str {
