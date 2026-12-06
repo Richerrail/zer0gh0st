@@ -1233,6 +1233,47 @@ fn by_score_desc(a: &(i64, f32), b: &(i64, f32)) -> std::cmp::Ordering {
         .then_with(|| a.0.cmp(&b.0))
 }
 
+/// Nombre de vecteurs lus par paquet pendant une recherche.
+const VECTOR_SCAN_BATCH: usize = 4096;
+
+/// Lit les embeddings par paquets et ne conserve que le top-k.
+///
+/// L'ancienne version collectait **tous** les BLOB (`Vec<(i64, Vec<u8>)>`)
+/// avant de scorer : mémoire et allocations proportionnelles à la base.
+fn top_k_by_cosine(
+    c: &Connection,
+    embedder: &str,
+    qv: &[f32],
+    limit: usize,
+) -> Result<Vec<(i64, f32)>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = c.prepare("SELECT knowledge_id, vector FROM embeddings WHERE embedder = ?1")?;
+    let mut rows = stmt.query(params![embedder])?;
+    let mut batch: Vec<(i64, Vec<u8>)> = Vec::with_capacity(VECTOR_SCAN_BATCH);
+    let mut top: Vec<(i64, f32)> = Vec::with_capacity(limit + VECTOR_SCAN_BATCH);
+    loop {
+        batch.clear();
+        while batch.len() < VECTOR_SCAN_BATCH {
+            match rows.next()? {
+                Some(r) => batch.push((r.get(0)?, r.get(1)?)),
+                None => break,
+            }
+        }
+        if batch.is_empty() {
+            break;
+        }
+        top.extend(score_rows(qv, &batch));
+        if top.len() > limit {
+            top.select_nth_unstable_by(limit, by_score_desc);
+            top.truncate(limit);
+        }
+    }
+    top.sort_by(by_score_desc);
+    Ok(top)
+}
+
 /// Score cosinus des embeddings. Décode chaque BLOB dans un buffer réutilisé
 /// (pas de `Vec` par ligne) et répartit le travail sur plusieurs threads
 /// au-delà d'un seuil. Le résultat reste dans l'ordre des lignes.
@@ -1299,29 +1340,8 @@ fn search_blocking(
 
     match (embedder, qv) {
         (Some(embedder), Some(qv)) => {
-            let rows = c
-                .prepare("SELECT knowledge_id, vector FROM embeddings WHERE embedder = ?1")
-                .and_then(|mut stmt| {
-                    let mapped = stmt
-                        .query_map(params![embedder], |r| {
-                            let id: i64 = r.get(0)?;
-                            let v: Vec<u8> = r.get(1)?;
-                            Ok((id, v))
-                        })?
-                        .collect::<std::result::Result<Vec<_>, _>>();
-                    mapped
-                });
-            if let Ok(rows) = rows {
-                let mut vec_scores = score_rows(&qv, &rows);
-                if limit == 0 {
-                    vec_scores.clear();
-                } else if vec_scores.len() > limit {
-                    // Garder le top `limit` sans trier toute la base.
-                    vec_scores.select_nth_unstable_by(limit, by_score_desc);
-                    vec_scores.truncate(limit);
-                }
-                vec_scores.sort_by(by_score_desc);
-                for (id, s) in vec_scores.into_iter().take(limit) {
+            if let Ok(vec_scores) = top_k_by_cosine(&c, &embedder, &qv, limit) {
+                for (id, s) in vec_scores {
                     if let Some(h) = hits.iter_mut().find(|h| h.id == id) {
                         h.score = (h.score + s).max(h.score);
                     } else if let Ok(mut stmt) = c.prepare(
@@ -3173,5 +3193,62 @@ mod tests {
             )
             .unwrap();
         assert_eq!(src, "/b/g.txt");
+    }
+
+    #[test]
+    fn top_k_batches_matches_full_scan() {
+        fn full_scan(c: &Connection, embedder: &str, qv: &[f32], limit: usize) -> Vec<(i64, f32)> {
+            let rows: Vec<(i64, Vec<u8>)> = c
+                .prepare("SELECT knowledge_id, vector FROM embeddings WHERE embedder = ?1")
+                .unwrap()
+                .query_map(params![embedder], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap();
+            let mut v = score_rows(qv, &rows);
+            if v.len() > limit {
+                v.select_nth_unstable_by(limit, by_score_desc);
+                v.truncate(limit);
+            }
+            v.sort_by(by_score_desc);
+            v
+        }
+
+        let (n, dim, limit) = (2_000usize, 64usize, 10usize);
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE embeddings(
+                 knowledge_id INTEGER PRIMARY KEY,
+                 embedder TEXT NOT NULL,
+                 vector BLOB NOT NULL
+             );",
+        )
+        .unwrap();
+        c.execute_batch("BEGIN").unwrap();
+        {
+            let mut st = c
+                .prepare(
+                    "INSERT INTO embeddings(knowledge_id, embedder, vector) VALUES (?1,'e',?2)",
+                )
+                .unwrap();
+            let mut blob = Vec::with_capacity(dim * 4);
+            for i in 0..n {
+                blob.clear();
+                for j in 0..dim {
+                    blob.extend_from_slice(&(((i * 31 + j) as f32 * 0.0001).sin()).to_le_bytes());
+                }
+                st.execute(params![i as i64, &blob]).unwrap();
+            }
+        }
+        c.execute_batch("COMMIT").unwrap();
+
+        let qv: Vec<f32> = (0..dim).map(|i| (i as f32 * 0.001).cos()).collect();
+        let expected = full_scan(&c, "e", &qv, limit);
+        let got = top_k_by_cosine(&c, "e", &qv, limit).unwrap();
+        assert_eq!(expected.len(), got.len());
+        for (x, y) in expected.iter().zip(&got) {
+            assert_eq!(x.0, y.0, "ids top-k différents");
+            assert!((x.1 - y.1).abs() < 1e-4, "scores différents");
+        }
     }
 }
