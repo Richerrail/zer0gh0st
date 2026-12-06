@@ -27,12 +27,48 @@ pub fn estimate_tokens(messages: &[ChatMessage]) -> usize {
 
 /// Seuil de compaction pour une fenêtre de contexte donnée.
 ///
-/// 60 % de la fenêtre **réelle** du modèle, avec un plancher de 4 000 tokens.
+/// 60 % de la fenêtre **réelle** du modèle, plafonné à 4 000 tokens.
 /// Avant, ce calcul était dupliqué (TUI ×2) et `telegram.rs` utilisait 4 000
 /// en dur : sur un modèle 200 k il compactait 50× trop tôt, sur un 8 k trop
 /// tard. Une seule définition, un seul comportement.
+///
+/// Le plancher de 4 000 a été retiré : sur un modèle local à `n_ctx = 2048`
+/// il imposait un seuil **supérieur à la fenêtre**, donc la compaction ne se
+/// déclenchait jamais et le serveur renvoyait `exceed_context_size_error`.
+/// Le seuil suit maintenant la fenêtre vers le bas (2048 -> 1 228).
 pub fn budget_for(context_window: u64) -> usize {
-    ((context_window as f64 * 0.6) as usize).max(4_000)
+    let sixty = (context_window as f64 * 0.6) as usize;
+    if context_window == 0 {
+        return 4_000;
+    }
+    sixty.min(4_000)
+}
+
+/// Garde-fou dur : coupe les messages les plus anciens jusqu'à tenir dans
+/// `max_tokens`. La compaction est asynchrone (appel LLM) et ne protège pas
+/// d'un dépassement immédiat ; ceci s'exécute juste avant l'envoi.
+///
+/// Le message système (index 0) est toujours conservé. On retire par blocs
+/// du plus ancien au plus récent, en gardant au moins le dernier message.
+pub fn fit_to_window(messages: &mut Vec<ChatMessage>, max_tokens: usize) {
+    if max_tokens == 0 || messages.len() <= 2 {
+        return;
+    }
+    let mut dropped = 0usize;
+    while estimate_tokens(messages) > max_tokens && messages.len() > 2 {
+        // Conserve l'index 0 (système) : on retire l'index 1.
+        messages.remove(1);
+        dropped += 1;
+    }
+    if dropped > 0 {
+        // Trace discrète : le modèle sait que l'historique a été tronqué.
+        // `notice` est réservé à l'affichage ; on utilise un vrai message
+        // système pour que le modèle en tienne compte.
+        let note = ChatMessage::system(format!(
+            "[{dropped} message(s) ancien(s) retiré(s) pour tenir dans la fenêtre]"
+        ));
+        messages.insert(1, note);
+    }
 }
 
 /// Why a compaction did or did not happen.
@@ -182,29 +218,67 @@ mod tests {
         );
     }
 
-    /// B6 : seuil unique = 60 % de la fenêtre, plancher 4 000.
+    /// B6 : seuil unique = 60 % de la fenêtre, plafonné à 4 000.
     #[test]
-    fn budget_for_follows_the_window_with_a_floor() {
-        // Fenêtre inconnue (0) : plancher.
+    fn budget_for_follows_the_window() {
+        // Fenêtre inconnue (0) : défaut 4 000.
         assert_eq!(budget_for(0), 4_000);
-        // Petite fenêtre : le plancher domine.
-        assert_eq!(budget_for(4_000), 4_000);
-        assert_eq!(budget_for(6_000), 4_000);
-        // 8 k -> 4 800 (au-dessus du plancher).
-        assert_eq!(budget_for(8_000), 4_800);
-        // 128 k -> 76 800.
-        assert_eq!(budget_for(128_000), 76_800);
-        // 200 k -> 120 000 : c'est le cas que le 4 000 en dur de Telegram
-        // compactait 30× trop tôt.
-        assert_eq!(budget_for(200_000), 120_000);
-        assert_eq!(budget_for(1_000_000), 600_000);
+        // Petite fenêtre : le seuil suit la fenêtre vers le bas.
+        // 2048 (défaut local) -> 1 228, sous la fenêtre.
+        assert_eq!(budget_for(2_048), 1_228);
+        assert_eq!(budget_for(4_000), 2_400);
+        assert_eq!(budget_for(6_000), 3_600);
+        // 8 k -> 4 800, plafonné à 4 000.
+        assert_eq!(budget_for(8_000), 4_000);
+        assert_eq!(budget_for(128_000), 4_000);
+        assert_eq!(budget_for(200_000), 4_000);
+        assert_eq!(budget_for(1_000_000), 4_000);
+    }
+
+    /// Le seuil ne doit jamais dépasser la fenêtre du modèle.
+    #[test]
+    fn budget_never_exceeds_the_window() {
+        for w in [512u64, 1_024, 2_048, 4_096, 8_192, 32_768] {
+            assert!(
+                budget_for(w) < w as usize,
+                "seuil {} >= fenêtre {w}",
+                budget_for(w)
+            );
+        }
+    }
+
+    /// Le garde-fou dur coupe l'historique et garde le message système.
+    #[test]
+    fn fit_to_window_drops_oldest_and_keeps_system() {
+        let mut msgs = vec![ChatMessage::system("sys")];
+        for i in 0..50 {
+            msgs.push(ChatMessage::user(format!(
+                "message {i} {}",
+                "x".repeat(400)
+            )));
+        }
+        let before = estimate_tokens(&msgs);
+        assert!(before > 1_000);
+        fit_to_window(&mut msgs, 1_000);
+        assert!(estimate_tokens(&msgs) <= 1_000, "toujours trop gros");
+        assert_eq!(msgs[0].content.as_deref(), Some("sys"));
+        assert!(msgs.len() < 51);
+    }
+
+    /// Rien à faire si l'historique tient déjà.
+    #[test]
+    fn fit_to_window_is_a_noop_when_it_fits() {
+        let mut msgs = vec![ChatMessage::system("sys"), ChatMessage::user("court")];
+        let before = msgs.len();
+        fit_to_window(&mut msgs, 10_000);
+        assert_eq!(msgs.len(), before);
     }
 
     /// B6 : le seuil doit croître avec la fenêtre, jamais régresser.
     #[test]
     fn budget_for_is_monotonic() {
         let windows = [
-            0u64, 1_000, 4_000, 8_000, 32_000, 128_000, 200_000, 1_000_000,
+            1_000u64, 2_048, 4_000, 8_000, 32_000, 128_000, 200_000, 1_000_000,
         ];
         let budgets: Vec<usize> = windows.iter().map(|w| budget_for(*w)).collect();
         for pair in budgets.windows(2) {

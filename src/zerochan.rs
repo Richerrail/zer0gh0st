@@ -534,8 +534,55 @@ pub fn draw_buttons(f: &mut Frame, area: Rect, zc: &ZeroChan) -> (Option<Rect>, 
     //   ┌ 0chan/mic ┐
     //   │ off / off │
     //   └───────────┘
-    if area.width < 13 || area.height < 3 {
+    if area.width < 13 || area.height == 0 {
         return (None, None);
+    }
+    // Zone trop basse pour le cadre 3 lignes : version compacte sur 1 ligne.
+    // Sans ça, le bloc débordait vers le haut et s'écrivait dans le chat.
+    if area.height < 3 {
+        let border = if zc.on { theme::accent() } else { theme::dim() };
+        let on_color = if zc.on {
+            theme::success()
+        } else {
+            theme::dim()
+        };
+        let mic_color = if zc.is_recording() {
+            theme::danger()
+        } else if zc.on {
+            theme::highlight()
+        } else {
+            theme::dim()
+        };
+        let mic = if zc.is_recording() {
+            "REC"
+        } else if zc.on {
+            "on"
+        } else {
+            "off"
+        };
+        let line = Line::from(vec![
+            Span::styled("0chan ", Style::default().fg(border)),
+            Span::styled(
+                if zc.on { "on" } else { "off" },
+                Style::default().fg(on_color),
+            ),
+            Span::styled(" · mic ", Style::default().fg(border)),
+            Span::styled(mic, Style::default().fg(mic_color)),
+        ]);
+        f.render_widget(Paragraph::new(line), area);
+        let r1 = Rect {
+            x: area.x,
+            y: area.y,
+            width: 6.min(area.width),
+            height: 1,
+        };
+        let r2 = Rect {
+            x: area.x + 9.min(area.width.saturating_sub(1)),
+            y: area.y,
+            width: area.width.saturating_sub(9),
+            height: 1,
+        };
+        return (Some(r1), Some(r2));
     }
     let border = if zc.on { theme::accent() } else { theme::dim() };
     let dim = Style::default().fg(border);

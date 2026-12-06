@@ -13,8 +13,12 @@ pub struct DecisionLog {
 
 impl DecisionLog {
     pub fn open() -> io::Result<Self> {
-        let dir = crate::code_mode::state_dir();
-        std::fs::create_dir_all(&dir)?;
+        Self::open_in(&crate::code_mode::state_dir())
+    }
+
+    /// Ouvre le journal dans un dossier précis (tests / setups portables).
+    pub fn open_in(dir: &std::path::Path) -> io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
         let path = dir.join("decisions.jsonl");
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         let _ = file;

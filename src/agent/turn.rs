@@ -10,8 +10,23 @@ pub(crate) const MAX_ITERATIONS: usize = 8;
 /// Hard ceiling on tool calls within a single turn.
 pub(crate) const MAX_TOOL_CALLS: usize = 24;
 
+/// Endpoint retenu pour le tour, avec la réponse du premier appel.
+///
+/// (client, contenu, appels d'outils, raison d'arrêt, endpoint d'origine)
+type ChosenEndpoint = (
+    ApiClient,
+    String,
+    Vec<crate::agent::history::ToolCall>,
+    Option<String>,
+    Endpoint,
+);
+
 /// Budget d'itérations par tour, surchargeable à chaud via `/maxit`.
 /// 0 = valeur par défaut (constante).
+///
+/// La surcharge est un `static` de processus : elle reste active pour TOUS les
+/// tours de la session en cours, et retombe au défaut à la fermeture du
+/// processus. Elle n'est jamais remise à zéro entre deux tours.
 static MAX_ITERATIONS_OVERRIDE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
@@ -30,14 +45,13 @@ pub fn set_max_iterations(n: usize) {
     MAX_ITERATIONS_OVERRIDE.store(n, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Budget d'appels d'outils par tour, surchargeable à chaud via `/maxit`.
-/// 0 = valeur par défaut (constante).
-static MAX_TOOL_CALLS_OVERRIDE: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
 /// Nombre courant d'appels d'outils max par tour.
+///
+/// `/maxit` pilote les deux budgets avec la même valeur : une itération peut
+/// émettre plusieurs appels d'outils, donc plafonner les appels sous les
+/// itérations rendrait la surcharge inopérante.
 pub fn max_tool_calls() -> usize {
-    let v = MAX_TOOL_CALLS_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+    let v = MAX_ITERATIONS_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
     if v == 0 {
         MAX_TOOL_CALLS
     } else {
@@ -45,9 +59,9 @@ pub fn max_tool_calls() -> usize {
     }
 }
 
-/// Définit le budget d'appels d'outils (0 = réinitialise au défaut).
+/// Définit le budget d'itérations ET d'appels d'outils (0 = défaut).
 pub fn set_max_tool_calls(n: usize) {
-    MAX_TOOL_CALLS_OVERRIDE.store(n, std::sync::atomic::Ordering::Relaxed);
+    MAX_ITERATIONS_OVERRIDE.store(n, std::sync::atomic::Ordering::Relaxed);
 }
 /// Reprises automatiques après une réponse tronquée (`finish_reason = length`).
 const MAX_CONTINUATIONS: u32 = 4;
@@ -162,6 +176,26 @@ fn wire_messages(
         .collect()
 }
 
+/// Comme `wire_messages`, mais borne l'historique à la fenêtre de l'endpoint.
+///
+/// Le mode local tourne avec une fenêtre fixe (`ZER0_CTX`, 2048 par défaut).
+/// La compaction est asynchrone (appel LLM) et peut ne pas avoir tourné : sans
+/// ce garde-fou, le serveur renvoie `exceed_context_size_error` (400) et le
+/// tour est perdu. Le garde-fou est ici, dans le chemin d'envoi, pour qu'aucun
+/// appel ne puisse l'oublier.
+fn wire_messages_for(
+    messages: &[crate::agent::history::ChatMessage],
+    ep: &Endpoint,
+) -> Vec<crate::agent::history::ChatMessage> {
+    let mut out = wire_messages(messages);
+    if ep.provider_id == "local" {
+        let window = crate::local::context_window();
+        let budget = crate::agent::compact::budget_for(window);
+        crate::agent::compact::fit_to_window(&mut out, budget);
+    }
+    out
+}
+
 pub async fn run_turn(
     endpoints: Vec<Endpoint>,
     system: String,
@@ -228,12 +262,7 @@ pub async fn run_turn_budgeted(
     let _budget = crate::budget::TurnGuard::enter();
 
     // --- first call, with failover across the ordered chain ---
-    let mut chosen: Option<(
-        ApiClient,
-        String,
-        Vec<crate::agent::history::ToolCall>,
-        Option<String>,
-    )> = None;
+    let mut chosen: Option<ChosenEndpoint> = None;
     let mut last_err = String::new();
     // Endpoints sautés parce qu'ils sont marqués en échec récent : sans cette
     // liste, si TOUS sont sautés, le message final était vide.
@@ -251,7 +280,7 @@ pub async fn run_turn_budgeted(
 
         let client = ep.client();
 
-        let wire = wire_messages(&messages);
+        let wire = wire_messages_for(&messages, ep);
         let response = tokio::select! {
             biased;
             _ = crate::cancel::cancelled() => {
@@ -274,7 +303,7 @@ pub async fn run_turn_budgeted(
             Ok((content, calls, finish)) => {
                 route::clear_failed(&ep.label);
                 let _ = ui.send(UiEvent::Active(ep.label.clone()));
-                chosen = Some((client.clone(), content, calls, finish));
+                chosen = Some((client.clone(), content, calls, finish, ep.clone()));
                 break 'endpoints;
             }
             Err(ChatError::Setup { err, status }) => {
@@ -340,7 +369,7 @@ pub async fn run_turn_budgeted(
         }
     }
 
-    let Some((client, mut content, mut calls, mut finish)) = chosen else {
+    let Some((client, mut content, mut calls, mut finish, chosen_ep)) = chosen else {
         let _ = ui.send(UiEvent::Error(failure_message(&last_err, &skipped)));
         return;
     };
@@ -383,7 +412,7 @@ pub async fn run_turn_budgeted(
                 let _ = ui.send(UiEvent::Info(format!(
                     "↪ réponse tronquée → reprise automatique ({continuations}/{MAX_CONTINUATIONS})"
                 )));
-                let wire = wire_messages(&messages);
+                let wire = wire_messages_for(&messages, &chosen_ep);
                 let response = tokio::select! {
                     biased;
                     _ = crate::cancel::cancelled() => {
@@ -509,7 +538,7 @@ pub async fn run_turn_budgeted(
         }
 
         // Subsequent calls stay on the chosen endpoint, but remain interruptible.
-        let wire = wire_messages(&messages);
+        let wire = wire_messages_for(&messages, &chosen_ep);
         let response = tokio::select! {
             biased;
             _ = crate::cancel::cancelled() => {
@@ -544,7 +573,7 @@ pub async fn run_turn_budgeted(
             "Tu as atteint la limite d'outils pour ce tour. Réponds MAINTENANT en texte, \
              sans appeler d'outil : résume ce qui a été fait, ce qui reste, et l'état exact.",
         ));
-        let wire = wire_messages(&messages);
+        let wire = wire_messages_for(&messages, &chosen_ep);
         let response = tokio::select! {
             biased;
             _ = crate::cancel::cancelled() => {

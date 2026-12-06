@@ -5,7 +5,7 @@ use crate::tools::ToolSpec;
 pub fn spec() -> ToolSpec {
     ToolSpec {
         name: "code_mode",
-        description: "Exécute un script JavaScript borné. Surface: caps.fs.read/list/write/delete, caps.http.get/post, caps.sleep, caps.zer0gh0st.list_tools. Chaque appel est médié (provenance/approval/budget), refus par défaut. Args JSON: {\"script\": \"...\", \"workdir\": \"...\"}.",
+        description: "Exécute un script JavaScript borné (moteur Boa, ES2020 partiel). Surface: caps.fs.read/list/write/delete, caps.http.get/post, caps.sleep, caps.zer0gh0st.list_tools. Chaque appel est médié (provenance/approval/budget), refus par défaut. Args JSON: {\"script\": \"...\", \"workdir\": \"...\"}. RÈGLES: (1) PAS de `await` (non supporté au top-level -> SyntaxError) ; les capacités sont synchrones. (2) PAS de `console` (n'existe pas) : la DERNIÈRE EXPRESSION du script est le résultat retourné. (3) `caps.fs.delete` exige une confirmation humaine (Ask), même dans le workdir. (4) Chemins hors workdir -> Ask ; chemins sensibles (/etc, /root, .ssh, .aws, .env, ..) -> Deny.",
         parameters: serde_json::json!({
             "type": "object",
             "properties": {

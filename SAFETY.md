@@ -161,6 +161,14 @@ Pas de `require`, `import`, `eval`, `Function`, `process`, `fetch`, ni I/O
 globale. Seul l'objet `caps` est exposé (`caps.fs.read/list/write/delete`,
 `caps.http.get/post`, `caps.sleep`, `caps.zer0gh0st.list_tools`).
 
+**Contraintes d'écriture des scripts** (moteur Boa 0.20, ES2020 partiel) :
+- **Pas de `await`** au top-level : Boa le rejette (`SyntaxError`). Les capacités
+  sont **synchrones** — `caps.fs.read(p)` retourne directement la valeur.
+- **Pas de `console`** : absent du moteur. La **dernière expression** du script
+  est la valeur retournée.
+- `caps.fs.delete` est toujours **Ask** (confirmation humaine), même dans le
+  workdir. Seuls les chemins sensibles restent **Deny**.
+
 **Médiation par appel de capacité** (déterministe, hors LLM, hors réseau) :
 1. **Provenance** (taint) : d'où vient la valeur. Les sorties de
    `fs.read`/`http.get` sont marquées ; une valeur tainted ne peut jamais

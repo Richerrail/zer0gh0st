@@ -237,13 +237,30 @@ fn str_replace(path: &str, old: &str, new: &str) -> String {
         Err(e) => return format!("Erreur de lecture: {e}"),
     };
     let count = content.matches(old).count();
-    if count == 0 {
-        return format!("Erreur: `old_str` introuvable dans {path}");
-    }
-    if count > 1 {
+    let updated = if count == 1 {
+        content.replacen(old, new, 1)
+    } else if count > 1 {
         return format!("Erreur: `old_str` apparaît {count} fois, rends-le unique");
-    }
-    let updated = content.replacen(old, new, 1);
+    } else {
+        // Repli tolérant aux espaces/indentation (bloc multi-lignes) : compare
+        // ligne par ligne en ignorant les espaces de bord (indentation).
+        match fuzzy_replace(&content, old, new) {
+            Fuzzy::One(u) => u,
+            Fuzzy::None => {
+                return format!(
+                    "Erreur: `old_str` introuvable dans {path} (même en ignorant l'indentation). \
+                     Contexte proche :\n{}",
+                    nearest_context(&content, old)
+                );
+            }
+            Fuzzy::Many(n) => {
+                return format!(
+                    "Erreur: `old_str` correspond (en ignorant l'indentation) à {n} endroits, \
+                     rends-le plus précis"
+                );
+            }
+        }
+    };
     let note = backup_note(Path::new(path));
     match fs::write(path, &updated) {
         Ok(()) => format!(
@@ -253,6 +270,80 @@ fn str_replace(path: &str, old: &str, new: &str) -> String {
             diff = diff_block(&content, &updated)
         ),
         Err(e) => format!("Erreur d'écriture: {e}"),
+    }
+}
+
+/// Résultat d'un remplacement flou (lignes).
+enum Fuzzy {
+    One(String),
+    None,
+    Many(usize),
+}
+
+/// Remplace un bloc de lignes en ignorant l'indentation (espaces/tabs de bord).
+fn fuzzy_replace(content: &str, old: &str, new: &str) -> Fuzzy {
+    let old_lines: Vec<&str> = old.lines().collect();
+    if old_lines.is_empty() {
+        return Fuzzy::None;
+    }
+    let content_lines: Vec<&str> = content.lines().collect();
+    let n = old_lines.len();
+    if n > content_lines.len() {
+        return Fuzzy::None;
+    }
+    let matches_trim = |a: &str, b: &str| a.trim() == b.trim();
+    let mut found: Option<(usize, usize)> = None; // (start_line, end_line_exclusive)
+    let mut count = 0usize;
+    for i in 0..=(content_lines.len() - n) {
+        if (0..n).all(|k| matches_trim(content_lines[i + k], old_lines[k])) {
+            count += 1;
+            if found.is_none() {
+                found = Some((i, i + n));
+            }
+        }
+    }
+    match count {
+        0 => Fuzzy::None,
+        1 => {
+            let (s, e) = found.unwrap();
+            // Reconstruit en préservant la présence/absence de newline final.
+            let had_trailing = content.ends_with('\n');
+            let mut out: Vec<String> = content_lines[..s].iter().map(|l| l.to_string()).collect();
+            for l in new.split('\n') {
+                out.push(l.to_string());
+            }
+            out.extend(content_lines[e..].iter().map(|l| l.to_string()));
+            let mut joined = out.join("\n");
+            if had_trailing {
+                joined.push('\n');
+            }
+            Fuzzy::One(joined)
+        }
+        n => Fuzzy::Many(n),
+    }
+}
+
+/// Extrait les lignes proches du bloc `old` (pour un message d'erreur utile).
+fn nearest_context(content: &str, old: &str) -> String {
+    let first = old.lines().next().unwrap_or("").trim();
+    if first.is_empty() {
+        return "(aucun indice)".into();
+    }
+    let mut out = String::new();
+    for (i, l) in content.lines().enumerate() {
+        if l.contains(first) {
+            let lo = i.saturating_sub(1);
+            let hi = (i + 3).min(content.lines().count());
+            for (j, cl) in content.lines().enumerate().take(hi).skip(lo) {
+                out.push_str(&format!("{:>4} | {}\n", j + 1, cl));
+            }
+            break;
+        }
+    }
+    if out.is_empty() {
+        "(introuvable — vérifie le chemin et le contenu exact via 'view')".into()
+    } else {
+        out
     }
 }
 
@@ -373,6 +464,22 @@ mod tests {
         let p = tmp("dup.txt");
         create(&p, "a\na\n");
         assert!(str_replace(&p, "a", "b").contains("2 fois"));
+        let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn str_replace_multiline_ignores_indentation() {
+        let p = tmp("indent.txt");
+        create(&p, "fn main() {\n    let x = 1;\n    let y = 2;\n}\n");
+        // old_str avec indentation DIFFÉRENTE (2 espaces au lieu de 4).
+        let r = str_replace(
+            &p,
+            "  let x = 1;\n  let y = 2;",
+            "  let x = 9;\n  let y = 9;",
+        );
+        assert!(r.contains("Remplacement effectué"), "{r}");
+        let c = fs::read_to_string(&p).unwrap();
+        assert!(c.contains("let x = 9;"));
         let _ = fs::remove_file(&p);
     }
 
