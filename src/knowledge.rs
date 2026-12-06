@@ -1257,7 +1257,7 @@ fn top_k_by_cosine(
     let mut stmt = c.prepare("SELECT knowledge_id, vector FROM embeddings WHERE embedder = ?1")?;
     let mut rows = stmt.query(params![embedder])?;
     let mut batch: Vec<(i64, Vec<u8>)> = Vec::with_capacity(VECTOR_SCAN_BATCH);
-    let mut top: Vec<(i64, f32)> = Vec::with_capacity(limit + VECTOR_SCAN_BATCH);
+    let mut top: Vec<(i64, f32)> = Vec::with_capacity(limit.saturating_add(VECTOR_SCAN_BATCH));
     loop {
         batch.clear();
         while batch.len() < VECTOR_SCAN_BATCH {

@@ -165,10 +165,36 @@ pub fn put(key: &str, value: &str) -> Result<()> {
 
 /// Écrit le coffre chiffré sur disque, en 0600 (le fichier contient des
 /// secrets : il ne doit être lisible que par son propriétaire).
+///
+/// Écriture **atomique** : un fichier temporaire puis `rename`. Une coupure
+/// pendant l'écriture laisse l'ancien coffre intact.
 fn write_file(v: &VaultFile) -> Result<()> {
-    std::fs::write(path(), serde_json::to_string_pretty(v)?)?;
+    let p = path();
+    let tmp = p.with_extension("enc.tmp");
+    let data = serde_json::to_string_pretty(v)?;
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(data.as_bytes())?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp, data)?;
+    }
     // Le coffre contient des secrets : lisible par le seul proprietaire.
-    crate::platform::restrict_permissions(&path(), false)?;
+    crate::platform::restrict_permissions(&tmp, false)?;
+    if let Err(e) = std::fs::rename(&tmp, &p) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
