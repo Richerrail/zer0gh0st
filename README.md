@@ -408,26 +408,28 @@ Réglages : tous les cœurs détectés (génération), moitié en préfill, cont
 
 ### Embedder local (mémoire sémantique hors ligne)
 
-L'embedder transforme un texte en vecteur. La base de connaissance utilise cet
-embedder. Vous pouvez utiliser un serveur distant ou un serveur local.
+L'embedder est un serveur. Il transforme un texte en vecteur. La base de
+connaissance utilise ces vecteurs.
 
-Le serveur local est gratuit. Il fonctionne hors ligne. Il utilise
-`llama-server`.
+Un embedder distant utilise le réseau. Un embedder local fonctionne hors ligne.
+Un embedder local est gratuit. Il utilise `llama-server`.
 
-Installez le modèle une fois :
+Procédure d'installation :
 
-```bash
-zer0 kb embed fetch
-```
+1. Téléchargez le modèle :
+
+   ```bash
+   zer0 kb embed fetch
+   ```
+
+2. Configurez l'embedder local :
+
+   ```bash
+   /embeddings set local-embed bge-m3-q8_0
+   ```
 
 Le modèle `bge-m3` est multilingue. Il utilise 1024 dimensions. Le fichier GGUF
-reste hors du binaire. Il est stocké dans `<données>/models/`.
-
-Configurez l'embedder local :
-
-```bash
-/embeddings set local-embed bge-m3-q8_0
-```
+n'est pas dans le binaire. Il est dans `<données>/models/`.
 
 #### Découverte de llama-server
 
@@ -439,13 +441,12 @@ zer0 trouve `llama-server` automatiquement. zer0 cherche dans cet ordre :
 4. Homebrew, `/usr/local/bin`, `~/.local/bin` et `~/.cargo/bin` (Linux, macOS).
 5. La variable `PATH`.
 
-Vous ne modifiez pas `PATH`.
+Ne modifiez pas `PATH`.
 
 #### Démarrage et veille
 
-`warm_start` est actif par défaut. zer0 démarre l'embedder en arrière-plan au
-lancement. Pour désactiver le démarrage automatique, mettez
-`warm_start = false`.
+`warm_start` est actif par défaut. zer0 démarre l'embedder en arrière-plan.
+Pour désactiver le démarrage automatique, mettez `warm_start = false`.
 
 zer0 ne démarre pas l'embedder dans ces cas :
 
@@ -454,15 +455,15 @@ zer0 ne démarre pas l'embedder dans ces cas :
 - La RAM libre est inférieure à `ZER0_EMBED_WARM_MIN_MB` (2560 Mio par défaut).
 
 `idle_stop_minutes` vaut 5 minutes par défaut. zer0 arrête son embedder après
-cette durée sans chat. Mettez `0` pour désactiver la veille.
+5 minutes sans chat. Mettez `0` pour désactiver la veille.
 
 zer0 arrête seulement un serveur qu'il a démarré. zer0 ne touche jamais un
 serveur manuel.
 
 #### Relance
 
-Sur Linux ou sur une machine avec moins de 8 Gio de RAM, zer0 ne relance pas
-automatiquement l'embedder. zer0 affiche un message. Utilisez :
+Sur Linux, zer0 ne relance pas l'embedder automatiquement. Il en va de même sur
+un ordinateur avec moins de 8 Gio de RAM. zer0 affiche un message. Utilisez :
 
 ```bash
 /embeddings start
@@ -470,9 +471,9 @@ automatiquement l'embedder. zer0 affiche un message. Utilisez :
 
 L'alias `/embed start` est aussi disponible.
 
-Sur les autres machines, zer0 relance l'embedder au message suivant.
+Sur les autres ordinateurs, zer0 relance l'embedder au message suivant.
 
-#### Garde-fou mémoire
+#### Protection mémoire
 
 zer0 surveille la RAM libre toutes les 10 secondes. Si la RAM libre est
 inférieure à `ZER0_EMBED_MIN_AVAILABLE_MB` (1024 Mio par défaut), zer0 arrête
