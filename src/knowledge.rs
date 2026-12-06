@@ -1206,7 +1206,7 @@ pub async fn search(query: &str, limit: usize) -> (Vec<Hit>, Option<String>) {
     // runtime. On isole donc l'embedding, puis la base part en `spawn_blocking`.
     let embedder = crate::memory::embedder_id();
     let (qv, embed_err) = match &embedder {
-        Some(_) => match crate::memory::embed(query).await {
+        Some(_) => match crate::memory::embed_for_search(query).await {
             Ok(v) => (Some(v), None),
             Err(e) => (None, Some(format!("embedding requête échoué: {e}"))),
         },

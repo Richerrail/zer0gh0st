@@ -287,7 +287,7 @@ pub fn embedder_id() -> Option<String> {
 }
 
 /// Résout l'endpoint d'embedding : (modèle, base_url, clé).
-async fn embedding_target() -> Result<(String, String, Option<String>)> {
+async fn embedding_target_common(ensure_local: bool) -> Result<(String, String, Option<String>)> {
     let g = config::load_global();
     let e = g
         .embeddings
@@ -301,15 +301,28 @@ async fn embedding_target() -> Result<(String, String, Option<String>)> {
     let provider =
         providers::find(&provider_id).ok_or_else(|| anyhow!("provider inconnu: {provider_id}"))?;
     // Embedder local : le serveur (llama-server --embeddings) est démarré à la
-    // demande. Pas de clé, pas de réseau — et une erreur explicite si le GGUF
-    // manque (`zer0 kb embed fetch`).
+    // demande pour l'ingestion. Sur le chemin de **recherche**, on ne démarre
+    // pas : on teste une disponibilité rapide et mémorisée, sinon on retombe
+    // en FTS sans payer 1,2 s par message.
     if provider.id == "local-embed" {
-        crate::local::ensure_embed(Some(&model)).await?;
+        if ensure_local {
+            crate::local::ensure_embed(Some(&model)).await?;
+        } else if !crate::local::embed_available().await {
+            return Err(anyhow!("serveur d'embedding local indisponible"));
+        }
     }
     // Même transport que le chat : passerelle si elle tourne (clé jamais dans
     // l'agent), sinon direct. Sinon l'embedding partait en direct → 401.
     let (base_url, key) = config::endpoint_for(&provider);
     Ok((model, base_url, key))
+}
+
+async fn embedding_target() -> Result<(String, String, Option<String>)> {
+    embedding_target_common(true).await
+}
+
+async fn embedding_target_search() -> Result<(String, String, Option<String>)> {
+    embedding_target_common(false).await
 }
 
 /// Vrai si le modele cible est servi par le `llama-server` local.
@@ -394,9 +407,23 @@ fn embed_retry_max() -> u32 {
     crate::util::env_u64("ZER0_EMBED_RETRY_MAX", 3, 0).min(6) as u32
 }
 
-/// Call an OpenAI-compatible `/embeddings` endpoint.
+/// Call an OpenAI-compatible `/embeddings` endpoint (peut démarrer l'embedder local).
 pub async fn embed(text: &str) -> Result<Vec<f32>> {
-    let (model, base_url, key) = embedding_target().await?;
+    let target = embedding_target().await?;
+    embed_with_target(text, target).await
+}
+
+/// Embedding d'une **requête de recherche** : ne démarre jamais le serveur
+/// local et échoue vite s'il est absent, pour laisser le repli FTS.
+pub async fn embed_for_search(text: &str) -> Result<Vec<f32>> {
+    let target = embedding_target_search().await?;
+    embed_with_target(text, target).await
+}
+
+async fn embed_with_target(
+    text: &str,
+    (model, base_url, key): (String, String, Option<String>),
+) -> Result<Vec<f32>> {
     let url = format!("{}/embeddings", base_url.trim_end_matches('/'));
     // llama-server local casse sur les blancs verticaux et quelques caracteres
     // hors vocabulaire : on normalise la requete, pas le texte stocke.
@@ -639,7 +666,7 @@ pub async fn search(query: &str, k: usize) -> SearchOutcome {
     let mut used_vectors = false;
 
     if let Some(qe) = &query_embedder {
-        match embed(query).await {
+        match embed_for_search(query).await {
             Ok(qv) => {
                 used_vectors = true;
                 let mut scored: Vec<(f32, &MemoryEntry)> = entries

@@ -868,18 +868,59 @@ pub fn embed_args(model: &Path, threads: u64, ctx: u64) -> Vec<String> {
     ]
 }
 
-/// Le serveur d'embedding répond-il ?
+/// Le serveur d'embedding répond-il ? (attente longue, pour le démarrage)
 pub async fn embed_is_up() -> bool {
+    embed_is_up_timeout(1200).await
+}
+
+async fn embed_is_up_timeout(ms: u64) -> bool {
     let url = format!("{}/v1/models", embed_base_url());
     match crate::http_client::HTTP_CLIENT
         .get(&url)
-        .timeout(Duration::from_millis(1200))
+        .timeout(Duration::from_millis(ms))
         .send()
         .await
     {
         Ok(r) => r.status().is_success(),
         Err(_) => false,
     }
+}
+
+/// Cache de disponibilité pour le **chemin de recherche**.
+///
+/// Une recherche de connaissance ne doit pas payer 1,2 s quand l'embedder est
+/// absent : probe courte (250 ms) et résultat mémorisé (10 s si up, 60 s si down).
+static EMBED_PROBE: std::sync::Mutex<Option<(std::time::Instant, bool)>> =
+    std::sync::Mutex::new(None);
+
+const EMBED_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+
+fn probe_ttl(up: bool) -> Duration {
+    if up {
+        Duration::from_secs(10)
+    } else {
+        Duration::from_secs(60)
+    }
+}
+
+pub(crate) fn set_embed_probe(up: bool) {
+    if let Ok(mut g) = EMBED_PROBE.lock() {
+        *g = Some((std::time::Instant::now(), up));
+    }
+}
+
+/// Disponibilité rapide et mémorisée, sans tenter de démarrer le serveur.
+pub async fn embed_available() -> bool {
+    if let Ok(g) = EMBED_PROBE.lock() {
+        if let Some((t, up)) = *g {
+            if t.elapsed() < probe_ttl(up) {
+                return up;
+            }
+        }
+    }
+    let up = embed_is_up_timeout(EMBED_PROBE_TIMEOUT.as_millis() as u64).await;
+    set_embed_probe(up);
+    up
 }
 
 fn cleanup_stale_embed_pid() -> bool {
@@ -920,6 +961,7 @@ pub async fn ensure_embed(wanted: Option<&str>) -> Result<String> {
         // Les threads sont lus **au démarrage** du serveur : `ZER0_EMBED_THREADS`
         // n'a aucun effet sur un serveur déjà lancé. Le dire, sinon on croit
         // l'avoir accéléré (constaté : « j'ai mis 4 threads, rien ne change »).
+        set_embed_probe(true);
         return Ok(
             "serveur d'embedding déjà actif — les threads sont lus à son \
 démarrage : `zer0 kb embed stop` puis relancer pour les changer"
@@ -969,6 +1011,7 @@ démarrage : `zer0 kb embed stop` puis relancer pour les changer"
     let deadline = std::time::Instant::now() + Duration::from_secs(90);
     while std::time::Instant::now() < deadline {
         if embed_is_up().await {
+            set_embed_probe(true);
             return Ok(format!(
                 "serveur d'embedding démarré — {} ({} threads, ctx {ctx}, port {EMBED_PORT})",
                 model.display(),
@@ -987,10 +1030,12 @@ démarrage : `zer0 kb embed stop` puis relancer pour les changer"
 pub fn stop_embed_if_owned() -> bool {
     cleanup_stale_embed_pid();
     let Some(owned) = read_pid_at(&embed_pid_path()) else {
+        set_embed_probe(false);
         return false;
     };
     if !is_owned_llama(&owned) {
         let _ = std::fs::remove_file(embed_pid_path());
+        set_embed_probe(false);
         return false;
     }
     let pid = owned.pid;
@@ -1014,6 +1059,7 @@ pub fn stop_embed_if_owned() -> bool {
             .status();
     }
     let _ = std::fs::remove_file(embed_pid_path());
+    set_embed_probe(false);
     true
 }
 
