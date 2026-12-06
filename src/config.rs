@@ -161,22 +161,37 @@ impl Default for GlobalConfig {
 }
 
 /// Optional embedding backend, OpenAI-compatible (`/embeddings`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmbeddingConfig {
     #[serde(default)]
     pub provider: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
-    /// Démarre l'embedder local en arrière-plan au lancement (opt-in).
+    /// Démarre l'embedder local en arrière-plan au lancement (activé d'office).
     ///
     /// Ignoré si `llama-server` ou le GGUF manquent, ou si la RAM disponible
-    /// est sous `ZER0_EMBED_WARM_MIN_MB` (2560 Mio par défaut).
-    #[serde(default)]
+    /// est sous `ZER0_EMBED_WARM_MIN_MB` (2560 Mio par défaut). `false` le coupe.
+    #[serde(default = "default_warm_start")]
     pub warm_start: bool,
     /// Mode veille : arrête l'embedder après N minutes sans chat (défaut 5).
     /// `0` désactive la veille. Ne stoppe que le serveur lancé par zer0.
     #[serde(default)]
     pub idle_stop_minutes: Option<u64>,
+}
+
+fn default_warm_start() -> bool {
+    true
+}
+
+impl Default for EmbeddingConfig {
+    fn default() -> Self {
+        Self {
+            provider: None,
+            model: None,
+            warm_start: true,
+            idle_stop_minutes: None,
+        }
+    }
 }
 
 /// A user-defined provider, added with `zer0 provider add-custom`.
@@ -912,5 +927,17 @@ mod tests {
         // Réactivation explicite.
         let g: GlobalConfig = toml::from_str("roles_enabled = true").unwrap();
         assert!(g.roles_enabled);
+    }
+
+    #[test]
+    fn embedding_warm_start_defaults_true_and_can_be_disabled() {
+        // Activé d'office quand le champ est absent.
+        let e: EmbeddingConfig =
+            toml::from_str("provider = 'local-embed'\nmodel = 'bge-m3'").unwrap();
+        assert!(e.warm_start);
+        assert!(EmbeddingConfig::default().warm_start);
+        // Désactivation explicite respectée.
+        let e: EmbeddingConfig = toml::from_str("warm_start = false").unwrap();
+        assert!(!e.warm_start);
     }
 }

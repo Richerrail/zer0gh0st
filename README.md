@@ -427,13 +427,13 @@ zer0 kb embed status         # serveur, modèle, empreinte
   `zer0` ne grossit pas de 600 Mo.
 - Changer d'embedder **invalide les vecteurs existants** (ils sont rangés par
   identifiant) : réindexer avec `zer0 kb ingest <dir> --embed`.
-- **Démarrage à la demande** : `[embeddings] warm_start = true` lance l'embedder
-  local en arrière-plan au démarrage de la TUI/mode `--once`. Il est ignoré si
-  `llama-server` ou le GGUF manquent, ou si la RAM disponible est sous
-  `ZER0_EMBED_WARM_MIN_MB` (2560 Mio par défaut) — pensé pour les machines 4 Go.
-  Si un serveur **déjà lancé par zer0** tourne encore (marqueur PID), il est
-  adopté : veille et garde-fou s'appliquent. Un serveur lancé manuellement n'est
-  jamais adopté ni arrêté.
+- **Démarrage à la demande** : `warm_start` (**activé par défaut**) lance l'embedder
+  local en arrière-plan au démarrage de la TUI/mode `--once` ; `false` le coupe.
+  Il est ignoré si `llama-server` ou le GGUF manquent, ou si la RAM disponible
+  est sous `ZER0_EMBED_WARM_MIN_MB` (2560 Mio par défaut) — pensé pour les
+  machines 4 Go. Si un serveur **déjà lancé par zer0** tourne encore (marqueur
+  PID), il est adopté : veille et garde-fou s'appliquent. Un serveur lancé
+  manuellement n'est jamais adopté ni arrêté.
 - **Mode veille** : `idle_stop_minutes` (défaut 5, `0` désactive) arrête
   l'embedder **lancé par zer0** après N minutes sans chat. Un serveur démarré
   manuellement (`kb embed start`) n'est jamais arrêté. Le message suivant le
