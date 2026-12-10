@@ -171,8 +171,8 @@ pub async fn run(args: &str) -> String {
         Ok(Ok(o)) => o,
         Ok(Err(e)) => {
             return format!(
-                "Erreur: impossible de lancer `tesseract` ({e}). \
-                 Installe-le : `sudo pacman -S tesseract` (+ `tesseract-data-fra` pour le français)."
+                "Erreur: impossible de lancer `tesseract` ({e}). {}",
+                install_hint()
             )
         }
         Err(_) => return format!("Erreur: OCR interrompu après {TIMEOUT_SECS}s."),
@@ -182,9 +182,9 @@ pub async fn run(args: &str) -> String {
         let err = String::from_utf8_lossy(&out.stderr);
         let first = err.lines().next().unwrap_or("échec inconnu");
         let hint = if err.contains("Failed loading language") {
-            " — langue absente : `sudo pacman -S tesseract-data-fra` (ou choisis `lang: eng`)."
+            format!(" — langue absente : {}", lang_hint())
         } else {
-            ""
+            String::new()
         };
         return format!("Erreur OCR ({first}){hint}");
     }
@@ -198,12 +198,41 @@ pub async fn run(args: &str) -> String {
     let mut out = format!("Image `{path}`{meta}\nOCR tesseract (lang={lang}) :\n{body}");
     if !missing.is_empty() {
         out.push_str(&format!(
-            "\nNote: langue(s) absente(s) : {} — repli sur {lang}. \
-             Installe-les : `sudo pacman -S tesseract-data-fra` (ou autre).",
-            missing.join(", ")
+            "\nNote: langue(s) absente(s) : {} — repli sur {lang}. {}",
+            missing.join(", "),
+            lang_hint()
         ));
     }
     out
+}
+
+/// Consigne d'installation de tesseract, adaptée à l'OS courant.
+fn install_hint() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Installe-le : `winget install --id UB-Mannheim.TesseractOCR -e` \
+         (puis `tesseract --list-langs` pour vérifier)."
+    } else if cfg!(target_os = "macos") {
+        "Installe-le : `brew install tesseract tesseract-lang`."
+    } else {
+        "Installe-le : `sudo apt install tesseract-ocr tesseract-ocr-fra` (Debian/Ubuntu), \
+         `sudo dnf install tesseract tesseract-langpack-fra` (Fedora), \
+         `sudo pacman -S tesseract tesseract-data-fra` (Arch)."
+    }
+}
+
+/// Consigne d'installation des données de langue, adaptée à l'OS courant.
+fn lang_hint() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "télécharge `fra.traineddata` depuis github.com/tesseract-ocr/tessdata \
+         et copie-le dans `C:\\Program Files\\Tesseract-OCR\\tessdata\\` \
+         (ou choisis `lang: eng`)."
+    } else if cfg!(target_os = "macos") {
+        "`brew install tesseract-lang` (ou choisis `lang: eng`)."
+    } else {
+        "`sudo apt install tesseract-ocr-fra` (Debian/Ubuntu), \
+         `sudo dnf install tesseract-langpack-fra` (Fedora), \
+         `sudo pacman -S tesseract-data-fra` (Arch) — ou choisis `lang: eng`."
+    }
 }
 
 #[cfg(test)]

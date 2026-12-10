@@ -154,6 +154,28 @@ function Install-CoreTools {
   } else { Ok "Visual Studio Build Tools (C++) déjà installé" }
 }
 
+function Install-OcrTools {
+  Refresh-Path
+
+  if (-not (Has-Command "tesseract.exe")) {
+    Install-WingetPackage "UB-Mannheim.TesseractOCR"
+  } else { Ok "Tesseract OCR déjà installé" }
+
+  if (-not (Has-Command "tesseract.exe")) {
+    Warn "Tesseract reste introuvable : l'outil read_image (OCR) sera indisponible."
+    Warn "Installe-le à la main : winget install --id UB-Mannheim.TesseractOCR -e"
+    return
+  }
+
+  $langs = ""
+  try { $langs = (& tesseract.exe --list-langs 2>$null) -join " " } catch { }
+  if ($langs -notmatch "\bfra\b") {
+    Warn "Langue française absente de Tesseract."
+    Warn "Télécharge fra.traineddata depuis github.com/tesseract-ocr/tessdata"
+    Warn "et copie-le dans C:\Program Files\Tesseract-OCR\tessdata\"
+  } else { Ok "Tesseract : langue fra disponible" }
+}
+
 function Install-VoiceTools {
   Refresh-Path
 
@@ -217,6 +239,7 @@ Write-Host ""
 
 if ($VoiceOnly) {
   Install-VoiceTools
+  Install-OcrTools
   Write-Host ""
   Ok "Prérequis Zero-chan installés."
   exit 0
@@ -226,8 +249,9 @@ Install-CoreTools
 
 if (-not $Minimal) {
   Install-VoiceTools
+  Install-OcrTools
 } else {
-  Warn "Mode minimal : voix et média ne sont pas installés."
+  Warn "Mode minimal : voix, média et OCR ne sont pas installés."
 }
 
 if (-not $SkipBuild) {
@@ -235,8 +259,8 @@ if (-not $SkipBuild) {
   if (-not (Has-Command "cargo.exe")) { Die "Cargo est introuvable après l'installation de Rust." }
   Push-Location $ProjectRoot
   try {
-    Info "Compilation de Zer0 (release)…"
-    $code = Invoke-NativeCommand "cargo.exe" @("build", "--release")
+    Info "Compilation de Zer0 + passerelle zer0-gw (release)…"
+    $code = Invoke-NativeCommand "cargo.exe" @("build", "--release", "--features", "gateway")
     if ($code -ne 0) { Die "La compilation Cargo a échoué." }
   } finally {
     Pop-Location
@@ -246,6 +270,12 @@ if (-not $SkipBuild) {
 Write-Host ""
 Ok "Installation terminée."
 Info "Binaire : $(Join-Path $ProjectRoot 'target\release\zer0.exe')"
+$gw = Join-Path $ProjectRoot "target\release\zer0-gw.exe"
+if (Test-Path $gw) {
+  Info "Passerelle : $gw (optionnelle, port 8787)"
+} elseif (-not $SkipBuild) {
+  Warn "zer0-gw.exe absent : la passerelle n'a pas été compilée."
+}
 if (-not $Minimal) {
   Info "Dans la TUI : F8 active Zero-chan, F10 active le micro."
 }

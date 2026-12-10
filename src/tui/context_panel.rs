@@ -1,8 +1,8 @@
 //! Panneau « Contexte de la session » toujours visible (brief §2.4 & §11.3).
 //!
-//! Rendu additif : permissions, fichiers touchés, environnement, règles,
-//! snapshot/undo. La couleur signifie le risque (vert autorisé / ambre
-//! confirmer / gris refusé), jamais la décoration.
+//! Rendu compact : permissions sur une ligne, fichiers touchés, environnement,
+//! règles, snapshot. La couleur signifie le risque (vert autorisé / ambre
+//! confirmer / rouge refusé), jamais la décoration.
 
 use ratatui::{
     layout::Rect,
@@ -23,18 +23,11 @@ pub enum Policy {
 }
 
 impl Policy {
-    fn label(&self) -> &'static str {
-        match self {
-            Self::Allow => "✓ autorisé",
-            Self::Ask => "⚠ confirmer",
-            Self::Deny => "✗ refusé",
-        }
-    }
     fn color(&self) -> ratatui::style::Color {
         match self {
             Self::Allow => palette::GREEN,
             Self::Ask => palette::AMBER,
-            Self::Deny => palette::MUTED,
+            Self::Deny => palette::RED,
         }
     }
 }
@@ -46,7 +39,9 @@ pub struct ContextInfo {
     pub session_id: String,
     #[allow(dead_code)]
     pub workspace: String,
+    #[allow(dead_code)]
     pub branch: String,
+    #[allow(dead_code)]
     pub model: String,
     #[allow(dead_code)]
     pub safe_mode: bool,
@@ -76,34 +71,57 @@ impl Default for ContextInfo {
     }
 }
 
-fn rule_line(label: &str, p: Policy) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(label.to_string(), Style::default().fg(palette::TEXT)),
-        Span::styled(format!("  {}", p.label()), Style::default().fg(p.color())),
-    ])
+/// Pastille d'état d'une permission : vert = autorisé, ambre = confirmer,
+/// rouge = refusé. La couleur porte le sens, jamais la décoration.
+fn dot(p: Policy) -> Span<'static> {
+    Span::styled("●", Style::default().fg(p.color()))
 }
 
-/// Construit les lignes du panneau.
+/// Une permission en une ligne : `Read ●`.
+fn perm_item(label: &'static str, p: Policy) -> Vec<Span<'static>> {
+    vec![
+        Span::styled(label, Style::default().fg(palette::TEXT)),
+        dot(p),
+        Span::raw(" "),
+    ]
+}
+
+/// Ligne compacte des 4 permissions. Tient sur une seule ligne de panneau.
+fn perms_line(info: &ContextInfo) -> Line<'static> {
+    let mut spans: Vec<Span<'static>> = vec![Span::styled(
+        "PERM ",
+        Style::default()
+            .fg(palette::MUTED)
+            .add_modifier(Modifier::BOLD),
+    )];
+    spans.extend(perm_item("Read ", info.read));
+    spans.extend(perm_item("Write ", info.write));
+    spans.extend(perm_item("Shell ", info.shell));
+    spans.extend(perm_item("Net ", info.network));
+    Line::from(spans)
+}
+
+fn section(title: &str) -> Line<'static> {
+    Line::from(Span::styled(
+        title.to_string(),
+        Style::default()
+            .fg(palette::MUTED)
+            .add_modifier(Modifier::BOLD),
+    ))
+}
+
+/// Construit les lignes du panneau (version compacte).
+///
+/// Les permissions tiennent sur une ligne. Le provider et le modèle sont
+/// affichés dans la carte Provider : rien n'est répété ici.
 pub fn build_lines(info: &ContextInfo) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
 
-    out.push(Line::from(Span::styled(
-        "PERMISSIONS",
-        Style::default()
-            .fg(palette::MUTED)
-            .add_modifier(Modifier::BOLD),
-    )));
-    out.push(rule_line("lecture", info.read));
-    out.push(rule_line("écriture", info.write));
-    out.push(rule_line("shell", info.shell));
-    out.push(rule_line("réseau", info.network));
+    out.push(perms_line(info));
 
-    out.push(Line::from(""));
-    out.push(Line::from(Span::styled(
-        format!("FICHIERS TOUCHÉS ({})", info.touched_files.len()),
-        Style::default()
-            .fg(palette::MUTED)
-            .add_modifier(Modifier::BOLD),
+    out.push(section(&format!(
+        "FICHIERS TOUCHÉS ({})",
+        info.touched_files.len()
     )));
     if info.touched_files.is_empty() {
         out.push(Line::from(Span::styled(
@@ -111,7 +129,7 @@ pub fn build_lines(info: &ContextInfo) -> Vec<Line<'static>> {
             Style::default().fg(palette::DIM),
         )));
     } else {
-        for f in info.touched_files.iter().take(6) {
+        for f in info.touched_files.iter().take(4) {
             out.push(Line::from(vec![
                 Span::styled("• ", Style::default().fg(palette::AMBER)),
                 Span::styled(f.clone(), Style::default().fg(palette::TEXT)),
@@ -119,33 +137,7 @@ pub fn build_lines(info: &ContextInfo) -> Vec<Line<'static>> {
         }
     }
 
-    out.push(Line::from(""));
-    out.push(Line::from(Span::styled(
-        "ENVIRONNEMENT",
-        Style::default()
-            .fg(palette::MUTED)
-            .add_modifier(Modifier::BOLD),
-    )));
-    if !info.model.is_empty() {
-        out.push(Line::from(Span::styled(
-            format!("modèle {}", info.model),
-            Style::default().fg(palette::TEXT),
-        )));
-    }
-    if !info.branch.is_empty() {
-        out.push(Line::from(Span::styled(
-            format!("branche {}", info.branch),
-            Style::default().fg(palette::TEXT),
-        )));
-    }
-
-    out.push(Line::from(""));
-    out.push(Line::from(Span::styled(
-        "RÈGLES ACTIVES",
-        Style::default()
-            .fg(palette::MUTED)
-            .add_modifier(Modifier::BOLD),
-    )));
+    out.push(section("RÈGLES ACTIVES"));
     out.push(Line::from(Span::styled(
         "ask : write · shell · delete",
         Style::default().fg(palette::TEXT),
@@ -155,15 +147,10 @@ pub fn build_lines(info: &ContextInfo) -> Vec<Line<'static>> {
         Style::default().fg(palette::TEXT),
     )));
 
-    out.push(Line::from(""));
     if info.snapshot_available {
         out.push(Line::from(Span::styled(
             "⛨ Snapshot avant écriture",
             Style::default().fg(palette::GREEN),
-        )));
-        out.push(Line::from(Span::styled(
-            "Réversible via /undo (24 h).",
-            Style::default().fg(palette::MUTED),
         )));
     }
 
@@ -216,9 +203,36 @@ mod tests {
             s.push('\n');
         }
         assert!(s.contains("Contexte de la session"));
-        assert!(s.contains("PERMISSIONS"));
-        assert!(s.contains("lecture"));
+        assert!(s.contains("PERM"));
+        assert!(s.contains("Read"));
         assert!(s.contains("Snapshot avant écriture"));
+    }
+
+    #[test]
+    fn permissions_fit_on_one_line() {
+        let lines = build_lines(&ContextInfo::default());
+        assert!(lines[0].spans.len() > 1, "4 permissions sur 1 ligne");
+        let first: String = lines[0]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect::<Vec<_>>()
+            .join("");
+        for label in ["Read", "Write", "Shell", "Net"] {
+            assert!(first.contains(label), "permission {label} manquante");
+        }
+        // La ligne doit tenir dans la largeur du panneau (40 col - 2 bordures).
+        assert!(first.chars().count() <= 38, "trop large : {first}");
+    }
+
+    #[test]
+    fn compact_panel_is_shorter_than_15_lines() {
+        let lines = build_lines(&ContextInfo::default());
+        assert!(
+            lines.len() <= 10,
+            "panneau trop haut : {} lignes",
+            lines.len()
+        );
     }
 
     #[test]

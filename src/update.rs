@@ -312,9 +312,119 @@ pub async fn run(check_only: bool, force: bool) -> Result<String> {
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// Avis de mise à jour au démarrage
+// ---------------------------------------------------------------------------
+
+/// Délai minimal entre deux vérifications réseau automatiques (24 h).
+pub const STARTUP_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
+
+/// Fichier d'état de la vérification automatique (dans le dossier de données).
+fn startup_state_path() -> std::path::PathBuf {
+    crate::config::data_dir().join("update-check.json")
+}
+
+/// État persistant de la vérification au démarrage.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct StartupState {
+    /// Horodatage Unix de la dernière vérification réseau.
+    #[serde(default)]
+    last_check: u64,
+    /// Dernier tag annoncé à l'utilisateur (évite de répéter le même avis).
+    #[serde(default)]
+    last_notified: String,
+}
+
+fn read_startup_state() -> StartupState {
+    std::fs::read_to_string(startup_state_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn write_startup_state(st: &StartupState) {
+    let path = startup_state_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(s) = serde_json::to_string_pretty(st) {
+        let _ = std::fs::write(&path, s);
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Construit l'avis affiché à l'utilisateur (aucune action, juste un message).
+pub fn startup_notice(tag: &str, url: &str, current: &str) -> String {
+    let mut msg =
+        format!("⬆ Nouvelle version de zer0gh0st disponible : {tag} (tu utilises {current}).\n");
+    if !url.is_empty() {
+        msg.push_str(&format!("   Notes : {url}\n"));
+    }
+    msg.push_str("   Mets à jour avec `/update` (ou `zer0 update`).");
+    msg
+}
+
+/// Vérification **automatique** au démarrage de la TUI.
+///
+/// - silencieuse en cas d'échec (hors ligne, quota GitHub, etc.) ;
+/// - au plus une requête réseau toutes les 24 h ;
+/// - n'annonce un tag qu'une seule fois ;
+/// - jamais pour un binaire de développement (`target/`).
+///
+/// Retourne le message à afficher, ou `None`.
+pub async fn startup_check() -> Option<String> {
+    let dev = std::env::current_exe()
+        .map(|p| is_dev_build(&p.display().to_string()))
+        .unwrap_or(false);
+    if dev {
+        return None;
+    }
+    let mut st = read_startup_state();
+    let now = now_secs();
+    if st.last_check != 0 && now.saturating_sub(st.last_check) < STARTUP_CHECK_INTERVAL_SECS {
+        return None;
+    }
+    let rel = match fetch_latest().await {
+        Ok(r) => r,
+        Err(_) => return None,
+    };
+    st.last_check = now;
+    let cur = current_version();
+    let msg = if is_newer(&rel.tag, cur) && rel.tag != st.last_notified {
+        st.last_notified = rel.tag.clone();
+        Some(startup_notice(&rel.tag, &rel.url, cur))
+    } else {
+        None
+    };
+    write_startup_state(&st);
+    msg
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_notice_mentions_tag_and_command() {
+        let m = startup_notice("v0.9.0", "https://example.test/r", "0.8.0");
+        assert!(m.contains("v0.9.0"), "{m}");
+        assert!(m.contains("0.8.0"), "{m}");
+        assert!(m.contains("/update"), "{m}");
+        assert!(m.contains("https://example.test/r"), "{m}");
+    }
+
+    #[test]
+    fn startup_notice_without_url_stays_clean() {
+        let m = startup_notice("v1.0.0", "", "0.9.0");
+        assert!(!m.contains("Notes :"), "{m}");
+        assert!(m.contains("/update"), "{m}");
+    }
 
     #[test]
     fn version_comparison_is_numeric() {

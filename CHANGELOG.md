@@ -1,3 +1,33 @@
+## v0.9.9 — Avis de mise à jour, sidebar redimensionnable, OCR multiplateforme (2026-12-08)
+
+- **feat(update)** : avis de nouvelle version **au démarrage**. Vérification
+  réseau en arrière-plan, **au plus une fois par 24 h** (état persistant
+  `update-check.json` dans le dossier de données). Le message donne le tag, le
+  lien des notes et la commande `/update`. **Silencieux** hors ligne, quota
+  GitHub atteint ou réponse invalide. Un tag n'est annoncé **qu'une fois**.
+  Aucune action automatique : la mise à jour reste manuelle.
+- **feat(tui)** : sidebar **redimensionnable** — `Ctrl+↑` agrandit la zone
+  modules, `Ctrl+↓` la réduit, `Ctrl+0` rend toute la place. Actif avec un
+  module ouvert, un menu, un overlay ou le focus panel.
+- **feat(tui)** : carte **Provider toujours visible**, même quand un module
+  occupe le bas. La carte affiche l'endpoint actif, le coût de session
+  (`~$x.xxxx`, `~$--` sans tarif) et les tokens en direct.
+- **fix(tui)** : le titre des bordures est **tronqué** avec `…` : la ligne ne
+  déborde plus la largeur du panneau.
+- **refactor(tui)** : panneau Contexte **compact** — permissions sur une ligne
+  (`Read ● Write ● Shell ● Net ●`), couleur = risque (vert autorisé, ambre
+  confirmer, rouge refusé), fichiers touchés, environnement, règles, snapshot.
+  Provider et modèle ne sont plus répétés.
+- **feat(ocr)** : `read_image` donne une **consigne d'installation adaptée à
+  l'OS** (pacman, apt, dnf, zypper, brew) quand `tesseract` ou la langue
+  manque, au lieu d'une commande Arch codée en dur.
+- **feat(install)** : `install.sh` installe **tesseract** et les données
+  françaises sur Arch, Debian/Ubuntu, Fedora, openSUSE et macOS.
+- **docs** : README — tableau des plateformes, installation Windows/macOS,
+  OCR et passerelle.
+- **chore** : `default-run = "zer0"` (le paquet contient aussi `zer0-gw`) ;
+  consignes « Fichiers » du prompt système resserrées.
+
 ## v0.9.7 — Base de connaissance normalisée et ingestion parallèle (2026-12-06)
 
 - **perf(knowledge)** : schéma SQLite **v2** — table `documents(id, source)`
