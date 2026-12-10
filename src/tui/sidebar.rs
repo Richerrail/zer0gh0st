@@ -62,24 +62,31 @@ fn box_lines(
     let inner = w.saturating_sub(2);
     let mut out: Vec<Line<'static>> = Vec::new();
 
-    // Bordure haute avec titre intégré.
-    let mut top = String::from("╭─");
-    let t = format!(" {title} ");
-    top.push_str(&t);
-    let used = 2 + t.chars().count();
-    for _ in used..(w - 1) {
-        top.push('─');
+    // Bordure haute avec titre intégré. Le titre est tronqué pour que la ligne
+    // ne déborde jamais la largeur `w`.
+    let max_title = w.saturating_sub(3); // 2 pour « ╭─ », 1 pour « ╮ »
+    let mut t = format!(" {title} ");
+    if t.chars().count() > max_title {
+        t = t
+            .chars()
+            .take(max_title.saturating_sub(1))
+            .collect::<String>()
+            + "…";
     }
-    top.push('╮');
+    let used = 2 + t.chars().count();
+    let mut rest = String::new();
+    for _ in used..(w - 1) {
+        rest.push('─');
+    }
+    rest.push('╮');
     let title_span = Span::styled(
-        format!(" {title} "),
+        t.clone(),
         Style::default()
             .fg(title_style.fg.unwrap_or(palette::TEXT))
             .bg(title_bg.unwrap_or(PANEL))
             .add_modifier(Modifier::BOLD),
     );
     // Reconstruit la ligne haute en 3 spans (coin, titre, reste).
-    let rest: String = top.chars().skip(2 + t.chars().count()).collect();
     out.push(Line::from(vec![
         Span::styled("╭─", bg(Style::default().fg(border_color))),
         title_span,
@@ -115,26 +122,14 @@ fn box_lines(
     out
 }
 
-/// Empile les panneaux (avec espacement) et retourne les lignes de contenu.
-fn build_content(info: &SidebarInfo, w: u16, focus: Option<usize>) -> Vec<Line<'static>> {
-    let mut content: Vec<Line<'static>> = Vec::new();
-    let mut idx = 0usize;
-    let mut push_panel = |lines: Vec<Line<'static>>| {
-        if !content.is_empty() {
-            content.push(Line::from("")); // espacement ~12px
-        }
-        content.extend(lines);
+/// Construit la carte Provider. Elle est toujours visible : son rendu est
+/// indépendant du reste de la sidebar.
+pub fn provider_card(info: &SidebarInfo, w: u16, focused: bool) -> Vec<Line<'static>> {
+    let border_color = if focused {
+        ratatui::style::Color::Rgb(88, 166, 255)
+    } else {
+        BORDER
     };
-    let blue = ratatui::style::Color::Rgb(88, 166, 255);
-    let border_for = |i: usize, base: ratatui::style::Color| {
-        if focus == Some(i) {
-            blue
-        } else {
-            base
-        }
-    };
-
-    // 1) Provider (index 0, toujours).
     let is_free = info.provider.to_lowercase().contains(":free");
     let badge = if is_free {
         Span::styled(
@@ -167,45 +162,74 @@ fn build_content(info: &SidebarInfo, w: u16, focus: Option<usize>) -> Vec<Line<'
             bg(Style::default().fg(palette::MUTED)),
         )),
     ];
-    push_panel(box_lines(
+    box_lines(
         "⚙ Provider",
         Style::default(),
         None,
-        border_for(idx, BORDER),
+        border_color,
         prov_body,
         w,
-    ));
-    idx += 1;
+    )
+}
 
-    // 3) zer0chan (si actif).
-    if info.zc_on {
-        let zc_body = vec![
-            Line::from(vec![
-                Span::styled(" /\\_/\\  ", bg(Style::default().fg(PURPLE))),
-                Span::styled(
-                    format!("💬 {} ", info.zc_state),
-                    bg(Style::default().fg(palette::MUTED)),
-                ),
-            ]),
-            Line::from(vec![Span::styled(
-                "( o.o )  ",
-                bg(Style::default().fg(PURPLE)),
-            )]),
-            Line::from(vec![Span::styled(
-                " > ^ <   ",
-                bg(Style::default().fg(PURPLE)),
-            )]),
-        ];
-        push_panel(box_lines(
-            "✿ zer0chan",
-            Style::default().fg(PURPLE),
-            None,
-            border_for(idx, PURPLE),
-            zc_body,
-            w,
-        ));
-        idx += 1;
-    }
+/// Hauteur de la carte zer0chan (2 bordures + 3 lignes de corps).
+pub const ZC_H: u16 = 5;
+
+/// Construit la carte zer0chan. Comme le Provider, elle a sa propre zone fixe :
+/// un module ouvert ne peut pas la masquer.
+pub fn zc_card(info: &SidebarInfo, w: u16, focused: bool) -> Vec<Line<'static>> {
+    let border_color = if focused {
+        ratatui::style::Color::Rgb(88, 166, 255)
+    } else {
+        PURPLE
+    };
+    let zc_body = vec![
+        Line::from(vec![
+            Span::styled(" /\\_/\\  ", bg(Style::default().fg(PURPLE))),
+            Span::styled(
+                format!("💬 {} ", info.zc_state),
+                bg(Style::default().fg(palette::MUTED)),
+            ),
+        ]),
+        Line::from(vec![Span::styled(
+            "( o.o )  ",
+            bg(Style::default().fg(PURPLE)),
+        )]),
+        Line::from(vec![Span::styled(
+            " > ^ <   ",
+            bg(Style::default().fg(PURPLE)),
+        )]),
+    ];
+    box_lines(
+        "✿ zer0chan",
+        Style::default().fg(PURPLE),
+        None,
+        border_color,
+        zc_body,
+        w,
+    )
+}
+
+/// Empile les cartes de modules. Le Provider et zer0chan ont leur propre zone
+/// fixe : ils ne sont pas ici.
+fn build_content(info: &SidebarInfo, w: u16, focus: Option<usize>) -> Vec<Line<'static>> {
+    let mut content: Vec<Line<'static>> = Vec::new();
+    // 0 = Provider, puis zer0chan s'il est actif. Les cartes continuent après.
+    let idx = 1 + info.zc_on as usize;
+    let mut push_panel = |lines: Vec<Line<'static>>| {
+        if !content.is_empty() {
+            content.push(Line::from("")); // espacement ~12px
+        }
+        content.extend(lines);
+    };
+    let blue = ratatui::style::Color::Rgb(88, 166, 255);
+    let border_for = |i: usize, base: ratatui::style::Color| {
+        if focus == Some(i) {
+            blue
+        } else {
+            base
+        }
+    };
 
     // 4) Radio (si ouvert).
     if let Some(track) = &info.radio {
@@ -236,7 +260,8 @@ fn build_content(info: &SidebarInfo, w: u16, focus: Option<usize>) -> Vec<Line<'
     content
 }
 
-/// Dessine la sidebar scrollable. Retourne le max_scroll (pour l'état).
+/// Dessine les panneaux sous le Provider (zer0chan, modules). Le Provider est
+/// rendu par l'appelant dans sa propre zone. Retourne le max_scroll.
 pub fn draw_bottom(
     f: &mut Frame,
     area: Rect,
@@ -244,9 +269,18 @@ pub fn draw_bottom(
     scroll: u16,
     focus: Option<usize>,
 ) -> u16 {
-    draw(f, area, info, scroll, focus)
+    draw_rest(f, area, info, scroll, focus)
 }
 
+/// Hauteur de la carte Provider (2 bordures + 2 lignes de corps).
+pub const PROVIDER_H: u16 = 4;
+
+/// Dessine la sidebar complète : Provider en haut (toujours visible), puis les
+/// autres panneaux dans la zone restante scrollable. Retourne le max_scroll.
+///
+/// L'app appelle `provider_card` + `draw_bottom` séparément (3 zones). Cette
+/// fonction reste pour les tests et le rendu en une seule zone.
+#[allow(dead_code)]
 pub fn draw(
     f: &mut Frame,
     area: Rect,
@@ -254,6 +288,65 @@ pub fn draw(
     scroll: u16,
     focus: Option<usize>,
 ) -> u16 {
+    if area.height == 0 || area.width == 0 {
+        return 0;
+    }
+    let prov_h = PROVIDER_H.min(area.height);
+    let prov_area = Rect {
+        x: area.x,
+        y: area.y,
+        width: area.width,
+        height: prov_h,
+    };
+    f.render_widget(
+        Paragraph::new(provider_card(info, area.width, focus == Some(0))),
+        prov_area,
+    );
+
+    let after_prov = Rect {
+        x: area.x,
+        y: area.y + prov_h,
+        width: area.width,
+        height: area.height.saturating_sub(prov_h),
+    };
+
+    let zc_h = if info.zc_on {
+        ZC_H.min(after_prov.height)
+    } else {
+        0
+    };
+    if zc_h > 0 {
+        f.render_widget(
+            Paragraph::new(zc_card(info, area.width, focus == Some(1))),
+            Rect {
+                height: zc_h,
+                ..after_prov
+            },
+        );
+    }
+
+    let rest_area = Rect {
+        x: area.x,
+        y: after_prov.y + zc_h,
+        width: area.width,
+        height: after_prov.height.saturating_sub(zc_h),
+    };
+
+    draw_rest(f, rest_area, info, scroll, focus)
+}
+
+/// Dessine uniquement les panneaux sous le Provider.
+fn draw_rest(
+    f: &mut Frame,
+    area: Rect,
+    info: &SidebarInfo,
+    scroll: u16,
+    focus: Option<usize>,
+) -> u16 {
+    if area.height == 0 || area.width == 0 {
+        return 0;
+    }
+
     let content = build_content(info, area.width, focus);
     let total = content.len() as u16;
     let max = total.saturating_sub(area.height);
@@ -376,5 +469,54 @@ mod tests {
         assert!(out2.contains("zer0chan"));
         assert!(out2.contains("calme... au repos"));
         assert!(out2.contains("/radio"));
+    }
+
+    /// Le Provider ne doit jamais disparaître, même scrollé au maximum.
+    #[test]
+    fn provider_stays_visible_at_max_scroll() {
+        let info = SidebarInfo {
+            provider: "Anthropic · claude-sonnet-4".into(),
+            provider_usage: "52k tok".into(),
+            zc_on: true,
+            zc_state: "calme... au repos".into(),
+            radio: Some("Boards of Canada".into()),
+        };
+        let backend = TestBackend::new(40, 12);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut max = 0;
+        term.draw(|f| {
+            max = draw(f, Rect::new(0, 0, 40, 12), &info, u16::MAX, None);
+        })
+        .unwrap();
+        assert!(max > 0, "le contenu doit dépasser la zone basse");
+        let buf = term.backend().buffer();
+        let mut s = String::new();
+        for y in 0..12 {
+            for x in 0..40 {
+                s.push_str(buf[(x, y)].symbol());
+            }
+            s.push('\n');
+        }
+        assert!(
+            s.contains("Provider"),
+            "Provider masqué au scroll max :\n{s}"
+        );
+    }
+
+    /// Un titre de carte plus large que la sidebar ne doit pas déborder.
+    #[test]
+    fn long_card_title_is_truncated() {
+        let lines = box_lines(
+            "ZER0 RADIO — un titre beaucoup trop long pour la sidebar",
+            Style::default(),
+            None,
+            BORDER,
+            vec![Line::from("corps")],
+            20,
+        );
+        for line in &lines {
+            let w: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
+            assert!(w <= 20, "ligne de {w} colonnes > 20 : {line:?}");
+        }
     }
 }

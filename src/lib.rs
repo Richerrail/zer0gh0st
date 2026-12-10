@@ -66,18 +66,10 @@ pub fn enrich_system(system: String) -> String {
     let env = environment_block();
     format!(
         "{system}\n\n## Fichiers\n\
-         - Pour écrire un fichier, utilise `text_editor` (command `create`) et mets le \
-           **contenu COMPLET** dans `file_text` (ou `content`). Un `file_text` vide est REFUSÉ.\n\
-         - Après écriture, **VÉRIFIE** avec `text_editor` (`view`) ou `code_exec` (`wc -c`) que le \
-           fichier n'est pas vide. Ne prétends JAMAIS avoir écrit un fichier sans l'avoir vérifié.\n\
-         - N'affiche PAS tout le fichier dans le chat : donne le chemin, la taille et un résumé.\n\
-         - Si le contenu est très long, écris-le en entier d'un coup ; sinon écris puis complète \
-           avec `insert`/`str_replace`.\n\
-         - Pour vérifier/tester, **préfère un one-liner `python -c \"…\"` simple** plutôt que de créer un \
-           fichier de test (`check.py`). Sous Windows : `python` (pas `python3`) ; `code_exec`\n\
-           utilise bash (Git Bash) s'il est présent, sinon PowerShell, sinon cmd (`ZER0_SHELL`\n\
-           pour forcer). Le quoting diffère selon le shell : en cas de doute, écris un petit\n\
-           script avec `text_editor`, exécute-le (`python script.py`), puis supprime-le.\n\
+         - Écris avec `text_editor` (`create`), contenu complet dans `file_text`.\n\
+         - Vérifie après écriture (`view` ou `wc -c`). N'annonce jamais un fichier non vérifié.\n\
+         - Donne le chemin, la taille et un résumé. N'affiche pas tout le fichier.\n\
+         - Teste avec `python3 -c \"…\"` (Windows : `python`). Supprime tout fichier temporaire.\n\
          - Crée les fichiers sous `{home}` avec un chemin absolu.\n\
          {env}"
     )

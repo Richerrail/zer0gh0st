@@ -245,7 +245,7 @@ spécifiques :
 | `code_exec` | bash (Git Bash) si présent, sinon PowerShell, sinon cmd — forçable par `ZER0_SHELL=bash\|powershell\|cmd` | `bash -lc` |
 | GPU local | `ZER0_GPU_LAYERS=auto` interroge `llama-server --list-devices` (CUDA/Vulkan/ROCm) | Metal par défaut (`-ngl 999`) |
 | Protection thermique | inactive (pas de capteurs portables) | inactive |
-| OCR (`read_image`) | langues via `tesseract --list-langs` | idem (Homebrew) |
+| OCR (`read_image`) | `tesseract` via `winget install UB-Mannheim.TesseractOCR` ; langues via `tesseract --list-langs` | `brew install tesseract tesseract-lang` ; langues via `tesseract --list-langs` |
 | Serveur local | `llama-server.exe` : WinGet, Scoop, Chocolatey, `Program Files`, dossier de zer0, `PATH` ou `ZER0_LLAMA_SERVER` | Homebrew, `/usr/local/bin`, `~/.local/bin`, `PATH` ou `ZER0_LLAMA_SERVER` |
 | Config / clés | `%APPDATA%\zer0\` | `~/Library/Application Support/zer0/` |
 | Passerelle | `zer0-gw.exe` (fourni dans le `.zip`) | `zer0-gw` (fourni dans le `.tar.gz`) |
@@ -293,7 +293,7 @@ xcode-select --install
 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
 
 # 3. Dépendances (voix, média, presse-papier)
-brew install sox mpv ffmpeg python@3.12
+brew install sox mpv ffmpeg python@3.12 tesseract tesseract-lang
 
 # 4. Zer0 + passerelle locale
 git clone https://github.com/Richerrail/zer0gh0st.git
@@ -351,9 +351,10 @@ cd zer0gh0st
 
 - Rust/Cargo, Git et Visual Studio Build Tools (compilateur C++ de `rusqlite`) ;
 - FFmpeg et **SoX_ng** pour l'enregistrement du micro Windows ;
+- **Tesseract OCR** (`UB-Mannheim.TesseractOCR`) et le modèle français `fra` pour `read_image` ;
 - Python 3.12 dans un venv `~\.venvs\zer0-whisper` ;
 - `faster-whisper` et une version compatible de PyAV (`av<16`) ;
-- la variable utilisateur `ZER0_PYTHON`, puis le binaire release.
+- la variable utilisateur `ZER0_PYTHON`, puis le binaire release **et la passerelle** (`--features gateway`).
 
 Options utiles :
 
@@ -370,17 +371,32 @@ winget install Rustlang.Rustup
 winget install Microsoft.VisualStudio.2022.BuildTools
 winget install Gyan.FFmpeg
 winget install sox_ng.sox_ng
+winget install UB-Mannheim.TesseractOCR
 winget install Python.Python.3.12
 py -3.12 -m venv "$env:USERPROFILE\.venvs\zer0-whisper"
 & "$env:USERPROFILE\.venvs\zer0-whisper\Scripts\python.exe" -m pip install "faster-whisper" "av<16"
-cargo build --release
+cargo build --release --features gateway
 .\target\release\zer0.exe
+.\target\release\zer0-gw.exe
 ```
+
+> - `--features gateway` est **requis** pour produire `zer0-gw.exe` : la cible a
+>   `required-features = ["gateway"]` dans `Cargo.toml`. Sans cette option,
+>   `cargo build --release` ne compile que `zer0.exe`.
+> - Tesseract doit exposer la langue `fra` : vérifiez avec
+>   `tesseract --list-langs`. Si `fra` manque, téléchargez `fra.traineddata`
+>   depuis <https://github.com/tesseract-ocr/tessdata> et copiez-le dans le
+>   dossier `tessdata` de l'installation Tesseract.
 
 > - `install.sh` est un script **bash**. Sous Windows, lancez-le via **Git Bash**
 >   (`bash scripts/install.sh`) ou **WSL**.
-> - `code_exec` utilise **`cmd /C`**. Installez **Git Bash** ou **WSL** pour
->   disposer des commandes bash.
+> - `code_exec` choisit son shell dans cet ordre : `ZER0_SHELL` explicite,
+>   sinon **Git Bash** s'il est présent, sinon **PowerShell**, sinon **cmd**.
+>   Installez **Git Bash** pour disposer des commandes POSIX (`wc`, `grep`…).
+>   Forcez avec `ZER0_SHELL=bash|powershell|cmd`.
+> - `install.cmd` est un lanceur : il appelle `scripts/install-windows.ps1` avec
+>   `-ExecutionPolicy Bypass`. Si une stratégie d'entreprise bloque PowerShell,
+>   lancez le `.ps1` manuellement ou suivez l'installation manuelle ci-dessous.
 > - Installation **manuelle** de la voix (si `install.cmd` n'est pas utilisé) :
 >   ```powershell
 >   winget install Gyan.FFmpeg
@@ -403,9 +419,9 @@ cargo build --release
 
 | OS | Prérequis | Notes |
 |---|---|---|
-| 🐧 **Linux** | `build-essential pkg-config` · audio `pipewire`/`pulseaudio-utils` · `wl-clipboard`\|`xclip` · `mpv`/`ffmpeg` | cible principale (testé) |
-| 🍎 **macOS** | Xcode CLT · `brew install sox mpv ffmpeg` | via `pbcopy`, micro via `sox` |
-| 🪟 **Windows** | **Visual Studio Build Tools (C++)** · `winget install Gyan.FFmpeg` + `winget install sox_ng.sox_ng` | micro via `sox_ng` ; `code_exec` = bash (Git Bash) → PowerShell → cmd, surcharge `ZER0_SHELL` |
+| 🐧 **Linux** | `build-essential pkg-config` · audio `pipewire`/`pulseaudio-utils` · `wl-clipboard`\|`xclip` · `mpv`/`ffmpeg` · `tesseract-ocr` + `tesseract-ocr-fra` | cible principale (testé) |
+| 🍎 **macOS** | Xcode CLT · `brew install sox mpv ffmpeg tesseract tesseract-lang` | via `pbcopy`, micro via `sox` |
+| 🪟 **Windows** | **Visual Studio Build Tools (C++)** · `winget install Gyan.FFmpeg` + `winget install sox_ng.sox_ng` + `winget install UB-Mannheim.TesseractOCR` | micro via `sox_ng` ; OCR via Tesseract ; `code_exec` = bash (Git Bash) → PowerShell → cmd, surcharge `ZER0_SHELL` |
 
 ### Mode 100 % local (aucune clé API)
 

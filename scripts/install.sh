@@ -42,25 +42,29 @@ install_debian() {
   $SUDO apt-get install -y build-essential pkg-config git curl ca-certificates
   [ "$MINIMAL" -eq 0 ] && $SUDO apt-get install -y \
     pipewire-bin pulseaudio-utils alsa-utils wl-clipboard xclip mpv ffmpeg sox \
-    python3 python3-pip python3-venv
+    python3 python3-pip python3-venv \
+    tesseract-ocr tesseract-ocr-fra
 }
 install_fedora() {
   $SUDO dnf install -y gcc gcc-c++ make pkgconf-pkg-config git curl
   [ "$MINIMAL" -eq 0 ] && $SUDO dnf install -y \
     pipewire-utils pulseaudio-utils alsa-utils wl-clipboard xclip mpv ffmpeg sox \
-    python3 python3-pip
+    python3 python3-pip \
+    tesseract tesseract-langpack-fra
 }
 install_arch() {
   $SUDO pacman -Sy --needed --noconfirm base-devel pkgconf git curl
   [ "$MINIMAL" -eq 0 ] && $SUDO pacman -Sy --needed --noconfirm \
     pipewire pulseaudio-utils alsa-utils wl-clipboard xclip mpv ffmpeg sox \
-    python python-pip
+    python python-pip \
+    tesseract tesseract-data-fra
 }
 install_suse() {
   $SUDO zypper install -y gcc gcc-c++ make pkg-config git curl
   [ "$MINIMAL" -eq 0 ] && $SUDO zypper install -y \
     pipewire-tools pulseaudio-utils alsa-utils wl-clipboard xclip mpv ffmpeg sox \
-    python3 python3-pip python3-virtualenv
+    python3 python3-pip python3-virtualenv \
+    tesseract-ocr tesseract-ocr-traineddata-french
 }
 install_darwin() {
   if ! command -v brew >/dev/null; then
@@ -71,7 +75,7 @@ install_darwin() {
     BREW_MISSING=1
     return
   fi
-  [ "$MINIMAL" -eq 0 ] && brew install sox mpv ffmpeg python@3.12
+  [ "$MINIMAL" -eq 0 ] && brew install sox mpv ffmpeg python@3.12 tesseract tesseract-lang
   # python@3.12 est keg-only : on l'ajoute au PATH de cette installation.
   [ "$MINIMAL" -eq 0 ] && export PATH="$(brew --prefix)/opt/python@3.12/libexec/bin:$PATH"
 }
@@ -85,7 +89,8 @@ case "$DISTRO" in
   *)
     echo "⚠ Distribution non reconnue ($DISTRO)."
     echo "  Installe manuellement : gcc/make, pkg-config, git, et (optionnel)"
-    echo "  pipewire|pulseaudio, wl-clipboard|xclip, mpv, ffmpeg, sox, python3+pip+venv."
+    echo "  pipewire|pulseaudio, wl-clipboard|xclip, mpv, ffmpeg, sox, python3+pip+venv,"
+    echo "  tesseract-ocr (+ données de langue fra) pour l'OCR."
     ;;
 esac
 

@@ -220,6 +220,12 @@ pub struct App {
     pub sidebar_scroll: u16,
     /// Scroll max de la sidebar (renvoyé par le rendu).
     pub sidebar_max: u16,
+    /// Hauteur de la zone modules (resizer manuel). `None` = occupe tout
+    /// l'espace restant sous le Provider.
+    pub panel_h: Option<u16>,
+    /// Hauteur réellement disponible pour la zone modules au dernier rendu.
+    /// Sert de base au resizer.
+    pub panel_avail: u16,
     /// L'usage réel a-t-il été loggé pour ce tour ?
     pub usage_logged_turn: bool,
     /// Prix du modèle actif : (prompt, completion) en USD/token.
@@ -485,6 +491,8 @@ pub async fn run(
         card_by_msg: std::collections::HashMap::new(),
         sidebar_scroll: 0,
         sidebar_max: 0,
+        panel_h: None,
+        panel_avail: 0,
         usage_logged_turn: false,
         model_pricing: None,
         session_cost: 0.0,
@@ -562,6 +570,18 @@ pub async fn run(
                 Err(e) => {
                     let _ = ui.send(UiEvent::Info(format!("⚠ mode local : {e}")));
                 }
+            }
+        });
+    }
+
+    // Avis de mise à jour : vérification réseau en arrière-plan, au plus une
+    // fois par 24 h, silencieuse en cas d'échec. Aucune action automatique :
+    // l'utilisateur décide (`/update`).
+    {
+        let ui = ui_tx.clone();
+        tokio::spawn(async move {
+            if let Some(msg) = crate::update::startup_check().await {
+                let _ = ui.send(UiEvent::Info(msg));
             }
         });
     }
@@ -5054,6 +5074,29 @@ fn handle_input(ev: Event, app: &mut App, ui_tx: &UnboundedSender<UiEvent>) {
         if k.kind != KeyEventKind::Press {
             return;
         }
+        // Resizer de la zone modules : Ctrl+↑ agrandit, Ctrl+↓ réduit,
+        // Ctrl+0 rend toute la place. Placé ici, avant tout bloc qui capte les
+        // touches, pour qu'il marche avec un module ouvert, un menu, un overlay
+        // ou le focus panel.
+        if k.modifiers.contains(KeyModifiers::CONTROL) {
+            match k.code {
+                KeyCode::Up => {
+                    let cur = app.panel_h.unwrap_or(app.panel_avail);
+                    app.panel_h = Some(cur.saturating_add(PANEL_H_STEP));
+                    return;
+                }
+                KeyCode::Down => {
+                    let cur = app.panel_h.unwrap_or(app.panel_avail);
+                    app.panel_h = Some(cur.saturating_sub(PANEL_H_STEP).max(PANEL_H_MIN));
+                    return;
+                }
+                KeyCode::Char('0') => {
+                    app.panel_h = None;
+                    return;
+                }
+                _ => {}
+            }
+        }
         // Modal de confirmation (brief §7.1 / §9) : seules y/n/d/Échap/Ctrl+C
         // passent, le scroll est bloqué, le reste est ignoré.
         if app.confirm_mode {
@@ -5081,7 +5124,9 @@ fn handle_input(ev: Event, app: &mut App, ui_tx: &UnboundedSender<UiEvent>) {
         }
         // Focus sidebar (Tab) : navigation clavier dans les panneaux.
         if app.focus_sidebar {
-            let max_sel = app.zc.on as usize + app.radio.now.is_some() as usize;
+            // Index 0 = Provider (zone fixe), puis zer0chan, puis radio.
+            let max_sel = 1 + app.zc.on as usize + app.radio.now.is_some() as usize;
+            // 0 = Provider, 1 = zer0chan (si actif), puis la carte module.
             match k.code {
                 KeyCode::Tab | KeyCode::Esc => {
                     app.focus_sidebar = false;
@@ -5251,6 +5296,7 @@ fn handle_input(ev: Event, app: &mut App, ui_tx: &UnboundedSender<UiEvent>) {
             let is_file = app.side_mode == Some(crate::fun::Mode::File);
             let is_term = app.side_mode == Some(crate::fun::Mode::Term);
             match k.code {
+                // Le resizer (Ctrl+↑/↓/0) est traité plus haut, avant ce bloc.
                 KeyCode::Tab => {
                     app.focus_panel = false;
                     return;
@@ -6079,6 +6125,15 @@ fn persist_message(app: &mut App, role: &str, content: &str) {
     }
 }
 
+/// Hauteur du panneau Contexte (2 bordures + 8 lignes de contenu).
+const CTX_H: u16 = 10;
+
+/// Hauteur minimale de la zone modules (resizer).
+const PANEL_H_MIN: u16 = 6;
+
+/// Pas du resizer, en lignes.
+const PANEL_H_STEP: u16 = 2;
+
 fn build_context_info(app: &App) -> context_panel::ContextInfo {
     use context_panel::{ContextInfo, Policy};
     let workspace = std::env::current_dir()
@@ -6153,9 +6208,17 @@ fn draw(f: &mut Frame, app: &mut App) {
             .direction(Direction::Horizontal)
             .constraints([Constraint::Min(20), Constraint::Length(sidebar_w)])
             .split(area);
+        // La zone zer0chan n'existe que si zer0chan est actif (F8). Sinon elle
+        // vaut 0 : le module récupère la place.
+        let zc_h = if app.zc.on { sidebar::ZC_H } else { 0 };
         let side = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Length(15), Constraint::Min(0)])
+            .constraints([
+                Constraint::Length(CTX_H),
+                Constraint::Length(sidebar::PROVIDER_H),
+                Constraint::Length(zc_h),
+                Constraint::Min(0),
+            ])
             .split(main[1]);
 
         // 1) Chat toujours à gauche.
@@ -6165,8 +6228,59 @@ fn draw(f: &mut Frame, app: &mut App) {
         let ctx = build_context_info(app);
         context_panel::draw(f, side[0], &ctx);
 
-        // 3) Bas de sidebar : module actif (via app.side_mode), sinon Pong
-        // (app.mode), sinon cards provider/zer0chan/radio.
+        // 2b) Provider toujours visible, même quand un module occupe le bas.
+        let provider = if app.active_endpoint.is_empty() {
+            format!("{} · {}", app.provider_name, app.model)
+        } else {
+            app.active_endpoint.clone()
+        };
+        let total_cost = app.session_cost + app.live_turn_cost;
+        let cost_label = if app.model_pricing.is_some() || app.session_cost > 0.0 {
+            format!("~${total_cost:.4}")
+        } else {
+            "~$--".to_string()
+        };
+        let live_tokens = estimate_tokens(app) + app.streaming_chars / 4;
+        let side_info = sidebar::SidebarInfo {
+            provider,
+            provider_usage: format!("{live_tokens} tok · {cost_label} session"),
+            zc_on: app.zc.on,
+            zc_state: app.zc.state.label().to_string(),
+            radio: app.radio.now.clone(),
+        };
+        let focus = if app.focus_sidebar {
+            Some(app.sidebar_sel)
+        } else {
+            None
+        };
+        f.render_widget(
+            Paragraph::new(sidebar::provider_card(
+                &side_info,
+                side[1].width,
+                focus == Some(0),
+            )),
+            side[1],
+        );
+        if zc_h > 0 {
+            f.render_widget(
+                Paragraph::new(sidebar::zc_card(
+                    &side_info,
+                    side[2].width,
+                    focus == Some(1),
+                )),
+                side[2],
+            );
+        }
+        app.panel_avail = side[3].height;
+
+        // 3) Zone modules : module actif (via app.side_mode), sinon Pong
+        // (app.mode), sinon les cartes zer0chan/radio.
+        // Resizer manuel : `panel_h` borne la hauteur. Le reste est laissé vide
+        // en dessous, pour que le Provider et le Contexte ne bougent jamais.
+        let mut panel_area = side[3];
+        if let Some(h) = app.panel_h {
+            panel_area.height = h.clamp(PANEL_H_MIN, side[3].height);
+        }
         use crate::fun::Mode;
         match app.side_mode {
             Some(
@@ -6177,37 +6291,13 @@ fn draw(f: &mut Frame, app: &mut App) {
                 | Mode::Cg
                 | Mode::Term
                 | Mode::Fun),
-            ) => draw_panel(f, side[1], app, m),
+            ) => draw_panel(f, panel_area, app, m),
             _ => {
                 if app.mode == Mode::Pong {
-                    app.pong.draw(f, side[1]);
+                    app.pong.draw(f, panel_area);
                 } else {
-                    let provider = if app.active_endpoint.is_empty() {
-                        format!("{} · {}", app.provider_name, app.model)
-                    } else {
-                        app.active_endpoint.clone()
-                    };
-                    let total_cost = app.session_cost + app.live_turn_cost;
-                    let cost_label = if app.model_pricing.is_some() || app.session_cost > 0.0 {
-                        format!("~${total_cost:.4}")
-                    } else {
-                        "~$--".to_string()
-                    };
-                    let live_tokens = estimate_tokens(app) + app.streaming_chars / 4;
-                    let side_info = sidebar::SidebarInfo {
-                        provider,
-                        provider_usage: format!("{live_tokens} tok · {cost_label} session"),
-                        zc_on: app.zc.on,
-                        zc_state: app.zc.state.label().to_string(),
-                        radio: app.radio.now.clone(),
-                    };
-                    let focus = if app.focus_sidebar {
-                        Some(app.sidebar_sel)
-                    } else {
-                        None
-                    };
                     app.sidebar_max =
-                        sidebar::draw_bottom(f, side[1], &side_info, app.sidebar_scroll, focus);
+                        sidebar::draw_bottom(f, panel_area, &side_info, app.sidebar_scroll, focus);
                 }
             }
         }
@@ -8450,6 +8540,8 @@ mod tests {
             card_by_msg: std::collections::HashMap::new(),
             sidebar_scroll: 0,
             sidebar_max: 0,
+            panel_h: None,
+            panel_avail: 0,
             usage_logged_turn: false,
             model_pricing: None,
             session_cost: 0.0,
