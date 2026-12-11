@@ -17,32 +17,32 @@
 
 > Version : voir le badge *release* ci-dessus ou [`CHANGELOG.md`](./CHANGELOG.md).
 
-## ▶ Démo (59 s)
+## ▶ Démo
 
-![Démo ZER0│GH0ST : agent, thèmes, mods et animation](./demo.gif)
+![Démo ZER0│GH0ST : code_mode, rôles, base de connaissance, 0box, 0chan et modules fun](./demo.gif)
 
-**[Démo complète en 1920×1080](./demo.mp4)** (2,4 Mo). Le GIF ci-dessus est la
-version compressée (900 px, 12 fps). GitHub affiche les GIF directement. GitHub
-n'affiche pas les vidéos.
+Le GIF est en **1920×1080**. GitHub l'affiche directement.
 
-1. `/codeexec` puis une phrase. L'agent lance **une vraie commande** (`ps`). Il
-   résume le résultat.
-2. Thème `castle` (Wolfenstein 3D) via le picker `/theme`.
-3. `/0file` : explorateur de fichiers rétro (lecture seule).
-4. `/t0p` : moniteur système en direct.
-5. `/pong` contre l'agent.
-6. Bascule sur un modèle `deepseek`. Une **animation « baleine »** apparaît dans
-   un overlay.
+1. `code_mode` + `text_editor` : l'agent enchaîne plusieurs outils dans un seul
+   script JS borné.
+2. `/role on` : routage par rôle.
+3. Question simple : l'agent liste les 3 plus gros fichiers du projet.
+4. `/kb stats` : état de la base de connaissance locale.
+5. `/maxit 24` : budget d'itérations.
+6. `/yolo on` : approbations automatiques.
+7. `/think` : raisonnement étendu.
+8. `/0box` : débat multi-agents sur « le mode `/yolo` doit-il être par défaut ? ».
+9. `/0chan` : Zero-chan dans le panneau latéral.
+10. `/fun` : modules dynamiques (`0meteo`, `dosgames`, `redbouton`, `soundrec`).
+11. `/kb search set -euo pipefail` : recherche hybride dans la base.
+12. `/yolo off`, `/role off`, `/quit`.
 
-> Les deux médias sont **versionnés** tels quels. Le dépôt ne contient aucun
-> script de génération. Pour refaire le GIF depuis le MP4 :
-> `ffmpeg -i demo.mp4 -vf "fps=12,scale=900:-1:flags=lanczos,palettegen" pal.png`
-> puis
-> `ffmpeg -i demo.mp4 -i pal.png -lavfi "fps=12,scale=900:-1:flags=lanczos[x];[x][1:v]paletteuse" demo.gif`.
+> Le GIF est **versionné** tel quel. Le dépôt ne contient aucun script de
+> génération.
 
-| Palette `/` (plus de 100 commandes) et Zero-chan | `zer0CL` : un shell dans le panneau |
+| `code_mode` et Zero-chan | Modules `/fun` |
 |---|---|
-| ![Palette de commandes](./screenshot.png) | ![zer0CL](./screenshot1.png) |
+| ![code_mode et Zero-chan](./screenshot.png) | ![Modules fun](./screenshot1.png) |
 
 **Zer0** est un agent d'ingénierie. Il vit dans un terminal. Il est réécrit de
 zéro en **Rust**. Il s'inspire d'Agent Zero, de Spynel et de Synnoesis. Son nom

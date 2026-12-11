@@ -229,7 +229,9 @@ impl FunRegistry {
 
     /// Liste les métadonnées des modules chargés.
     pub fn list_meta(&self) -> Vec<&zer0fun_api::Meta> {
-        self.modules.values().map(|m| &m.meta).collect()
+        let mut v: Vec<&zer0fun_api::Meta> = self.modules.values().map(|m| &m.meta).collect();
+        v.sort_by(|a, b| a.name.cmp(&b.name));
+        v
     }
 
     /// Vérifie si un module est chargé.

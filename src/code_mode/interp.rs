@@ -159,6 +159,10 @@ fn cap_fs_read(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
             mark_tainted(&s);
             Ok(JsValue::from(js_string!(s)))
         }
+        // Message explicite : un binaire n'est pas du texte UTF-8.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => throw(format!(
+            "fs.read: fichier binaire ou non-UTF8, illisible comme texte ({path})"
+        )),
         Err(e) => throw(format!("fs.read: {e}")),
     }
 }
@@ -171,11 +175,59 @@ fn cap_fs_list(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
     mediate(CapabilityId::FsList, "path", path.clone())?;
     match std::fs::read_dir(&path) {
         Ok(rd) => {
-            let names: Vec<String> = rd
+            // Tableau d'objets {name, path, is_dir, size} : le script itère
+            // directement, sans deviner le format. Ordre stable (nom croissant).
+            let mut entries: Vec<(String, String, bool, u64)> = rd
                 .flatten()
-                .map(|e| e.file_name().to_string_lossy().to_string())
+                .map(|e| {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    let full = e.path().to_string_lossy().to_string();
+                    let md = e.metadata().ok();
+                    let is_dir = md.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+                    let size = md.map(|m| m.len()).unwrap_or(0);
+                    (name, full, is_dir, size)
+                })
                 .collect();
-            Ok(JsValue::from(js_string!(names.join("\n"))))
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+            let arr = boa_engine::object::builtins::JsArray::new(ctx);
+            for (name, full, is_dir, size) in entries {
+                let o = JsObject::with_object_proto(ctx.intrinsics());
+                o.define_property_or_throw(
+                    js_string!("name"),
+                    PropertyDescriptor::builder()
+                        .value(JsValue::from(js_string!(name)))
+                        .enumerable(true)
+                        .build(),
+                    ctx,
+                )?;
+                o.define_property_or_throw(
+                    js_string!("path"),
+                    PropertyDescriptor::builder()
+                        .value(JsValue::from(js_string!(full)))
+                        .enumerable(true)
+                        .build(),
+                    ctx,
+                )?;
+                o.define_property_or_throw(
+                    js_string!("is_dir"),
+                    PropertyDescriptor::builder()
+                        .value(JsValue::from(is_dir))
+                        .enumerable(true)
+                        .build(),
+                    ctx,
+                )?;
+                o.define_property_or_throw(
+                    js_string!("size"),
+                    PropertyDescriptor::builder()
+                        .value(JsValue::from(size as f64))
+                        .enumerable(true)
+                        .build(),
+                    ctx,
+                )?;
+                arr.push(JsValue::from(o), ctx)?;
+            }
+            Ok(JsValue::from(arr))
         }
         Err(e) => throw(format!("fs.list: {e}")),
     }
@@ -506,6 +558,31 @@ mod tests {
         );
         let e = run_t(&script, &d).unwrap_err();
         assert!(e.contains("DENY"), "exfiltration bloquée: {e}");
+    }
+
+    #[test]
+    fn fs_list_returns_an_array_of_objects() {
+        let d = wd();
+        std::fs::write(format!("{d}/a.txt"), "hello").unwrap();
+        std::fs::create_dir_all(format!("{d}/sub")).unwrap();
+        let script = format!(
+            "const e = caps.fs.list('{}'); \
+             const a = e.find(x => x.name === 'a.txt'); \
+             const s = e.find(x => x.name === 'sub'); \
+             [Array.isArray(e), e.length, a.size, a.is_dir, s.is_dir].join('|')",
+            d.replace('\\', "/")
+        );
+        let out = run_t(&script, &d).unwrap();
+        assert_eq!(out, "true|2|5|false|true", "liste = tableau d'objets: {out}");
+    }
+
+    #[test]
+    fn fs_read_on_binary_gives_a_clear_error() {
+        let d = wd();
+        std::fs::write(format!("{d}/b.bin"), [0xff, 0xfe, 0x00, 0x01]).unwrap();
+        let e = run_t(&format!("caps.fs.read('{}/b.bin')", d.replace('\\', "/")), &d)
+            .unwrap_err();
+        assert!(e.contains("binaire"), "message explicite attendu: {e}");
     }
 
     #[test]
