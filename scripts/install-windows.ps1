@@ -26,25 +26,47 @@ param(
   [switch]$SkipBuild
 )
 
-$ErrorActionPreference = "Stop"
-try {
-  [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-  $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-} catch { }
-$ProjectRoot = Split-Path -Parent $PSScriptRoot
+# Dossier utilisateur réel. $HOME n'est pas garanti sous Windows PowerShell 5.1.
+$UserHome = $env:USERPROFILE
+if (-not $UserHome) { $UserHome = [Environment]::GetFolderPath("UserProfile") }
 
 function Info($message) { Write-Host "-> $message" -ForegroundColor Cyan }
 function Ok($message)   { Write-Host "OK $message" -ForegroundColor Green }
 function Warn($message) { Write-Host "!  $message" -ForegroundColor Yellow }
 function Die($message)  { Write-Host "X  $message" -ForegroundColor Red; exit 1 }
 
+if (-not $UserHome) { Die "Dossier utilisateur introuvable (USERPROFILE vide)." }
+
+# Racine du dépôt = parent du dossier scripts. $PSScriptRoot seul donne scripts.
+$ProjectRoot = Split-Path -Parent $PSScriptRoot
+if (-not (Test-Path (Join-Path $ProjectRoot "Cargo.toml"))) {
+  $gitRoot = ""
+  try { $gitRoot = (& git.exe -C $PSScriptRoot rev-parse --show-toplevel 2>$null) } catch { }
+  if ($gitRoot -and (Test-Path (Join-Path $gitRoot.Trim() "Cargo.toml"))) {
+    $ProjectRoot = $gitRoot.Trim()
+  }
+}
+
+# Conserve le Path de la session et ajoute les entrées Machine/User absentes.
+# Ne remplace jamais $env:Path : cela casse les commandes déjà résolues.
 function Refresh-Path {
   $machine = [Environment]::GetEnvironmentVariable("Path", "Machine")
   $user = [Environment]::GetEnvironmentVariable("Path", "User")
-  $env:Path = (($machine, $user) -join ";")
-  if ($env:Path -and -not $env:Path.EndsWith(";")) { $env:Path += ";" }
-  $cargoBin = Join-Path $HOME ".cargo\bin"
-  if (Test-Path $cargoBin) { $env:Path = "$cargoBin;$env:Path" }
+  $current = @($env:Path -split ";" | Where-Object { $_ })
+  $extra = @((($machine, $user) -join ";") -split ";" | Where-Object { $_ })
+  $seen = @{}
+  $merged = @()
+  foreach ($entry in ($current + $extra)) {
+    $key = $entry.TrimEnd("\").ToLower()
+    if ($seen.ContainsKey($key)) { continue }
+    $seen[$key] = $true
+    $merged += $entry
+  }
+  $env:Path = ($merged -join ";")
+  $cargoBin = Join-Path $UserHome ".cargo\bin"
+  if ((Test-Path $cargoBin) -and ($env:Path -notlike "*$cargoBin*")) {
+    $env:Path = "$cargoBin;$env:Path"
+  }
 }
 
 function Has-Command([string]$name) {
@@ -54,6 +76,7 @@ function Has-Command([string]$name) {
 # Windows PowerShell transforme la sortie stderr d'un programme natif en
 # erreur PowerShell. On la laisse passer sans interrompre le script, puis on
 # contrôle explicitement le code de sortie.
+# Le pipe vers Out-Host réinitialise $LASTEXITCODE : on le capture avant.
 function Invoke-NativeCommand(
   [string]$FilePath,
   [string[]]$ArgumentList
@@ -62,7 +85,9 @@ function Invoke-NativeCommand(
   $ErrorActionPreference = "Continue"
   try {
     & $FilePath @ArgumentList | Out-Host
-    return $LASTEXITCODE
+    $code = $LASTEXITCODE
+    if ($null -eq $code) { $code = 0 }
+    return $code
   } finally {
     $ErrorActionPreference = $previous
   }
@@ -83,12 +108,21 @@ function Install-WingetPackage(
   )
   if ($Override) { $wingetArgs += @("--override", $Override) }
   $code = Invoke-NativeCommand "winget.exe" $wingetArgs
-  if ($code -ne 0) { Die "Échec de l'installation WinGet : $Id" }
-  Refresh-Path
+  # 0 = succès, -1978335189 (0x8A15002B) = déjà installé.
+  if ($code -eq 0) { Refresh-Path; return }
+  if ($code -eq -1978335189) {
+    Ok "$Id est déjà installé"
+    Refresh-Path
+    return
+  }
+  Die "Échec de l'installation WinGet : $Id (code $code)"
 }
 
 function Test-VcTools {
-  $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+  $pf86 = ${env:ProgramFiles(x86)}
+  if (-not $pf86) { $pf86 = $env:ProgramFiles }
+  if (-not $pf86) { return $false }
+  $vswhere = Join-Path $pf86 "Microsoft Visual Studio\Installer\vswhere.exe"
   if (-not (Test-Path $vswhere)) { return $false }
   $installation = & $vswhere -latest -products * `
     -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
@@ -103,7 +137,9 @@ function Find-Python312 {
     if (-not $command) { continue }
     try {
       $version = & $command.Source -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" 2>$null
-      if ($LASTEXITCODE -eq 0 -and $version.Trim() -eq "3.12") { return $command.Source }
+      if ($LASTEXITCODE -eq 0 -and $version -and ($version.Trim() -eq "3.12")) {
+        return $command.Source
+      }
     } catch { }
   }
 
@@ -154,26 +190,58 @@ function Install-CoreTools {
   } else { Ok "Visual Studio Build Tools (C++) déjà installé" }
 }
 
+# Chemin canonique de l'installeur UB-Mannheim. Un stub tesseract.exe dans
+# system32 ne doit pas faire croire que l'OCR est installé.
+function Find-Tesseract {
+  $candidates = @(
+    (Join-Path $env:ProgramFiles "Tesseract-OCR\tesseract.exe"),
+    (Join-Path $UserHome "AppData\Local\Programs\Tesseract-OCR\tesseract.exe")
+  )
+  foreach ($candidate in $candidates) {
+    if (Test-Path $candidate) { return $candidate }
+  }
+  return $null
+}
+
 function Install-OcrTools {
   Refresh-Path
 
-  if (-not (Has-Command "tesseract.exe")) {
+  $tesseract = Find-Tesseract
+  if (-not $tesseract) {
     Install-WingetPackage "UB-Mannheim.TesseractOCR"
-  } else { Ok "Tesseract OCR déjà installé" }
+    Refresh-Path
+    $tesseract = Find-Tesseract
+  } else { Ok "Tesseract OCR déjà installé : $tesseract" }
 
-  if (-not (Has-Command "tesseract.exe")) {
+  if (-not $tesseract) {
     Warn "Tesseract reste introuvable : l'outil read_image (OCR) sera indisponible."
     Warn "Installe-le à la main : winget install --id UB-Mannheim.TesseractOCR -e"
     return
   }
 
-  $langs = ""
-  try { $langs = (& tesseract.exe --list-langs 2>$null) -join " " } catch { }
-  if ($langs -notmatch "\bfra\b") {
-    Warn "Langue française absente de Tesseract."
-    Warn "Télécharge fra.traineddata depuis github.com/tesseract-ocr/tessdata"
-    Warn "et copie-le dans C:\Program Files\Tesseract-OCR\tessdata\"
-  } else { Ok "Tesseract : langue fra disponible" }
+  $tessdata = Join-Path (Split-Path -Parent $tesseract) "tessdata"
+  $fra = Join-Path $tessdata "fra.traineddata"
+  if (-not (Test-Path $fra)) {
+    Info "Téléchargement de fra.traineddata…"
+    $url = "https://github.com/tesseract-ocr/tessdata_fast/raw/main/fra.traineddata"
+    $expected = "ced037562e8c80c13122dece28dd477d399af80911a28791a66a63ac1e3445ca"
+    try {
+      New-Item -ItemType Directory -Force -Path $tessdata | Out-Null
+      Invoke-WebRequest -Uri $url -OutFile $fra -UseBasicParsing
+      $hash = (Get-FileHash -Path $fra -Algorithm SHA256).Hash.ToLower()
+      if ($hash -ne $expected) {
+        Remove-Item -Path $fra -Force -ErrorAction SilentlyContinue
+        Warn "fra.traineddata corrompu (SHA-256 inattendu) : fichier supprimé."
+        Warn "Attendu : $expected"
+        Warn "Obtenu  : $hash"
+      }
+    } catch {
+      Warn "Téléchargement de fra.traineddata impossible : $($_.Exception.Message)"
+      Warn "Copie-le à la main dans $tessdata"
+    }
+  }
+  if (Test-Path $fra) { Ok "Tesseract : langue fra disponible" }
+  else { Warn "Langue française absente de Tesseract." }
 }
 
 function Install-VoiceTools {
@@ -184,7 +252,13 @@ function Install-VoiceTools {
   } else { Ok "FFmpeg déjà installé" }
 
   if (-not (Has-Command "sox_ng.exe")) {
-    Install-WingetPackage "sox_ng.sox_ng"
+    # L'identifiant WinGet de SoX_ng n'est pas stable : l'échec ne doit pas
+    # interrompre l'installation. SoX reste optionnel pour Zero-chan.
+    try { Install-WingetPackage "sox_ng.sox_ng" }
+    catch { Warn "SoX_ng non installé (identifiant WinGet incertain)." }
+    if (-not (Has-Command "sox_ng.exe")) {
+      Warn "SoX_ng absent : installe-le à la main si le rééchantillonnage audio échoue."
+    }
   } else { Ok "SoX_ng déjà installé" }
 
   $python = Find-Python312
@@ -196,7 +270,7 @@ function Install-VoiceTools {
   if (-not $python) { Die "Python 3.12 introuvable après l'installation WinGet." }
   Ok "Python 3.12 : $python"
 
-  $venv = Join-Path $HOME ".venvs\zer0-whisper"
+  $venv = Join-Path $UserHome ".venvs\zer0-whisper"
   $venvPython = Join-Path $venv "Scripts\python.exe"
   if (-not (Test-Path $venvPython)) {
     Info "Création du venv STT : $venv"
@@ -227,6 +301,7 @@ function Install-VoiceTools {
   $code = Invoke-NativeCommand $venvPython @("-c", "import faster_whisper, av; print(f'   faster-whisper {faster_whisper.__version__} - PyAV {av.__version__}')")
   if ($code -ne 0) { Die "Le venv STT est installé mais ses imports échouent." }
 
+  # User suffit : le venv vit dans le profil. Machine exigerait l'élévation.
   [Environment]::SetEnvironmentVariable("ZER0_PYTHON", $venvPython, "User")
   $env:ZER0_PYTHON = $venvPython
   Ok "ZER0_PYTHON configuré : $venvPython"
@@ -257,6 +332,10 @@ if (-not $Minimal) {
 if (-not $SkipBuild) {
   Refresh-Path
   if (-not (Has-Command "cargo.exe")) { Die "Cargo est introuvable après l'installation de Rust." }
+  $manifest = Join-Path $ProjectRoot "Cargo.toml"
+  if (-not (Test-Path $manifest)) {
+    Die "Cargo.toml introuvable dans $ProjectRoot. Lance le script depuis le dépôt Zer0."
+  }
   Push-Location $ProjectRoot
   try {
     Info "Compilation de Zer0 + passerelle zer0-gw (release)…"
@@ -267,12 +346,77 @@ if (-not $SkipBuild) {
   }
 }
 
+# Prépare la configuration de la passerelle : dossier, gw.toml, jeton admin.
+# Le jeton n'est jamais affiché ni journalisé.
+function Initialize-GatewayConfig {
+  $configDir = Join-Path $env:ProgramData "zer0-gw"
+  $configFile = Join-Path $configDir "gw.toml"
+  try {
+    New-Item -ItemType Directory -Force -Path $configDir | Out-Null
+  } catch {
+    Warn "Dossier $configDir non créé : $($_.Exception.Message)"
+    Warn "Crée-le à la main (droits administrateur) puis relance."
+    return
+  }
+
+  if (-not (Test-Path $configFile)) {
+    $template = @"
+# Configuration zer0-gw. Généré par install-windows.ps1.
+listen = "127.0.0.1:8787"
+log_level = "info"
+"@
+    try {
+      Set-Content -Path $configFile -Value $template -Encoding UTF8
+      Ok "Configuration créée : $configFile"
+    } catch {
+      Warn "Écriture de $configFile impossible : $($_.Exception.Message)"
+    }
+  } else { Ok "Configuration déjà présente : $configFile" }
+
+  $token = [Environment]::GetEnvironmentVariable("ZER0_GW_ADMIN_TOKEN", "User")
+  if (-not $token) {
+    $bytes = New-Object byte[] 32
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    $rng.GetBytes($bytes)
+    $token = -join ($bytes | ForEach-Object { $_.ToString("x2") })
+    [Environment]::SetEnvironmentVariable("ZER0_GW_ADMIN_TOKEN", $token, "User")
+    $env:ZER0_GW_ADMIN_TOKEN = $token
+    Ok "Jeton admin généré (variable User ZER0_GW_ADMIN_TOKEN, valeur non affichée)"
+  } else { Ok "Jeton admin déjà configuré" }
+}
+
+# Démarre la passerelle quelques secondes et vérifie /health.
+function Test-GatewayStart([string]$ExePath, [string]$ConfigFile) {
+  Info "Test de démarrage de zer0-gw…"
+  $proc = $null
+  try {
+    $proc = Start-Process -FilePath $ExePath -ArgumentList $ConfigFile -PassThru -WindowStyle Hidden
+    $deadline = (Get-Date).AddSeconds(10)
+    $healthy = $false
+    while ((Get-Date) -lt $deadline) {
+      Start-Sleep -Milliseconds 500
+      try {
+        $response = Invoke-WebRequest -Uri "http://127.0.0.1:8787/health" -UseBasicParsing -TimeoutSec 2
+        if ($response.StatusCode -eq 200) { $healthy = $true; break }
+      } catch { }
+    }
+    if ($healthy) { Ok "Passerelle : /health répond 200" }
+    else { Warn "Passerelle : /health ne répond pas. Vérifie $ConfigFile et le port 8787." }
+  } catch {
+    Warn "Démarrage de zer0-gw impossible : $($_.Exception.Message)"
+  } finally {
+    if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+  }
+}
+
 Write-Host ""
 Ok "Installation terminée."
 Info "Binaire : $(Join-Path $ProjectRoot 'target\release\zer0.exe')"
 $gw = Join-Path $ProjectRoot "target\release\zer0-gw.exe"
 if (Test-Path $gw) {
   Info "Passerelle : $gw (optionnelle, port 8787)"
+  Initialize-GatewayConfig
+  Test-GatewayStart $gw (Join-Path $env:ProgramData "zer0-gw\gw.toml")
 } elseif (-not $SkipBuild) {
   Warn "zer0-gw.exe absent : la passerelle n'a pas été compilée."
 }
