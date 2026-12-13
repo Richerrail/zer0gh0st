@@ -176,6 +176,8 @@ pub const TREE: &[Node] = &[
         &[
             n("zer0push", "/zer0push "),
             n("zer0push dry-run", "/zer0push --dry-run"),
+            n("newbuild", "/newbuild"),
+            n("newbuild dry-run", "/newbuild --dry-run"),
         ],
     ),
     g(

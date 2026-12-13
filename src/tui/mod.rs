@@ -1492,6 +1492,7 @@ fn handle_command(app: &mut App, text: &str, ui_tx: &UnboundedSender<UiEvent>) {
         "/img" => handle_img(app, &args),
         "/update" => cmd_update(app, &args, ui_tx),
         "/zer0push" => cmd_zer0push(app, &args, ui_tx),
+        "/newbuild" => cmd_newbuild(app, &args, ui_tx),
         "/0do" => cmd_0do(app, &args, ui_tx),
         "/remember" => cmd_remember(&args, ui_tx),
         "/recall" => cmd_recall(&args, ui_tx),
@@ -2018,6 +2019,7 @@ fn handle_command(app: &mut App, text: &str, ui_tx: &UnboundedSender<UiEvent>) {
              /img <chemin>              joint une image au prochain message (vision)\n\
              /update [check]            met à jour le binaire (Releases GitHub)\n\
              /zer0push [titre] [--base <b>] [--draft] [--commit] [--dry-run]  tests + push + PR (gh)\n\
+             /newbuild [--remote <r>] [--branch <b>] [--no-pull] [--no-build] [--dry-run]  pull + build release\n\
              /0do [scan|status|key|power] [args]  mod appareils du réseau (Roku ECP)\n\
              /theme [nom]              menu des thèmes (castle, noir, noir-rouge)\n\
              /sound [on|off]           sons d'interface (défaut : off)\n\
@@ -2516,6 +2518,43 @@ fn cmd_0do(app: &mut App, args: &[&str], ui_tx: &UnboundedSender<UiEvent>) {
                 ));
             }
         }
+    });
+}
+
+/// `/newbuild` : `git pull` puis `cargo build --release --features gateway`.
+/// Le travail est long : il part dans une tâche, le rapport revient en
+/// `UiEvent::Info`. Aucune action destructive : jamais de `--force`.
+fn cmd_newbuild(app: &mut App, args: &[&str], ui_tx: &UnboundedSender<UiEvent>) {
+    let opts = match crate::newbuild::parse_args(args) {
+        Ok(o) => o,
+        Err(e) => {
+            app.messages.push(ChatMessage::notice(format!("{e}")));
+            return;
+        }
+    };
+    app.messages.push(ChatMessage::notice(if opts.dry_run {
+        "🧪 newbuild (dry-run) : plan seulement…"
+    } else {
+        "🔨 newbuild : pull → build release…"
+    }));
+    let ui = ui_tx.clone();
+    tokio::spawn(async move {
+        let report = tokio::task::spawn_blocking(move || crate::newbuild::run(&opts))
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("tâche interrompue : {e}")));
+        let text = match report {
+            Ok(r) => {
+                let mut s = r.lines.join("\n");
+                s.push_str(if r.ok {
+                    "\n✅ terminé"
+                } else {
+                    "\n❌ arrêté (voir ci-dessus)"
+                });
+                s
+            }
+            Err(e) => format!("❌ newbuild : {e}"),
+        };
+        let _ = ui.send(UiEvent::Info(text));
     });
 }
 
