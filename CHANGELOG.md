@@ -1,3 +1,15 @@
+## v0.9.92 — Commande `/newbuild`, install Windows avec `git pull` (2026-12-12)
+
+- **feat(tui)** : commande **`/newbuild`** — exécute `git pull --ff-only origin
+  main` puis `cargo build --release --features gateway`. Sortie en streaming
+  dans le panneau. Échec du pull → compilation de la version locale.
+- **feat(install)** : `install-windows.ps1` fait un **`git pull --ff-only`**
+  avant la compilation. Nouveau commutateur **`-NoPull`** pour l'ignorer.
+  Détection `git.exe` puis `git`. Dépôt absent, git absent ou pull en échec →
+  avertissement, la compilation continue.
+- **docs** : `install.cmd` — ligne d'aide `-NoPull`.
+- **test(newbuild)** : 7 tests unitaires.
+
 ## v0.9.91 — Pastille Net fidèle à la politique réseau (2026-12-12)
 
 - **fix(tui)** : la pastille `Net` du panneau Contexte reflète la **politique

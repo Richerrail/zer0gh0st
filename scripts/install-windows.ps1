@@ -9,6 +9,7 @@
   -VoiceOnly : installe uniquement la chaîne vocale Zero-chan.
   -Minimal   : installe seulement la chaîne de compilation (sans voix/média).
   -SkipBuild : n'effectue pas la compilation Cargo.
+  -NoPull    : n'effectue pas le `git pull` avant la compilation.
 
 .EXAMPLE
   .\scripts\install.cmd
@@ -23,7 +24,8 @@
 param(
   [switch]$VoiceOnly,
   [switch]$Minimal,
-  [switch]$SkipBuild
+  [switch]$SkipBuild,
+  [switch]$NoPull
 )
 
 # Dossier utilisateur réel. $HOME n'est pas garanti sous Windows PowerShell 5.1.
@@ -338,6 +340,35 @@ if (-not $SkipBuild) {
   }
   Push-Location $ProjectRoot
   try {
+    # Récupère la dernière version du dépôt avant de compiler.
+    # Sans ce pull, le binaire compilé reste celui du clone d'origine.
+    if (-not $NoPull) {
+      $gitExe = $null
+      foreach ($candidate in @("git.exe", "git")) {
+        if (Has-Command $candidate) { $gitExe = $candidate; break }
+      }
+      if ($gitExe) {
+        $isRepo = $false
+        try {
+          $ErrorActionPreference = "Continue"
+          & $gitExe -C $ProjectRoot rev-parse --is-inside-work-tree *> $null
+          $isRepo = ($LASTEXITCODE -eq 0)
+        } catch { $isRepo = $false }
+        if ($isRepo) {
+          Info "Récupération de la dernière version (git pull)…"
+          $code = Invoke-NativeCommand $gitExe @("-C", $ProjectRoot, "pull", "--ff-only", "origin", "main")
+          if ($code -ne 0) {
+            Warn "git pull a échoué (code $code). Compilation de la version locale."
+          }
+        } else {
+          Warn "Dossier sans dépôt git : pull ignoré."
+        }
+      } else {
+        Warn "git introuvable : pull ignoré."
+      }
+    } else {
+      Info "Pull ignoré (-NoPull)."
+    }
     Info "Compilation de Zer0 + passerelle zer0-gw (release)…"
     $code = Invoke-NativeCommand "cargo.exe" @("build", "--release", "--features", "gateway")
     if ($code -ne 0) { Die "La compilation Cargo a échoué." }

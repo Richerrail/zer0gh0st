@@ -34,6 +34,7 @@ pub mod memory;
 pub mod models;
 pub mod mods;
 pub mod monitor;
+pub mod newbuild;
 pub mod pdf;
 pub mod personas;
 pub mod platform;
