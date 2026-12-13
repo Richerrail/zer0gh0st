@@ -6161,7 +6161,13 @@ fn build_context_info(app: &App) -> context_panel::ContextInfo {
         } else {
             Policy::Deny
         },
-        network: Policy::Deny,
+        // Le réseau n'est pas refusé : `caps.http.get` passe et `caps.http.post`
+        // demande confirmation. `Ask` reflète cette politique réelle.
+        network: if app.code_exec {
+            Policy::Ask
+        } else {
+            Policy::Deny
+        },
         touched_files: Vec::new(),
         snapshot_available: true,
     }

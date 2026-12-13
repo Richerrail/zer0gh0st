@@ -110,6 +110,40 @@ fn section(title: &str) -> Line<'static> {
     ))
 }
 
+/// Lignes « RÈGLES ACTIVES », dérivées des politiques réelles.
+///
+/// Une ligne par niveau : `allow`, `ask`, `deny`. Une ligne vide est omise.
+fn rules_lines(info: &ContextInfo) -> Vec<Line<'static>> {
+    let mut allow: Vec<&str> = Vec::new();
+    let mut ask: Vec<&str> = Vec::new();
+    let mut deny: Vec<&str> = Vec::new();
+
+    for (label, p) in [
+        ("read", info.read),
+        ("write", info.write),
+        ("shell", info.shell),
+        ("network", info.network),
+    ] {
+        match p {
+            Policy::Allow => allow.push(label),
+            Policy::Ask => ask.push(label),
+            Policy::Deny => deny.push(label),
+        }
+    }
+
+    let mut out = Vec::new();
+    for (level, items) in [("allow", allow), ("ask", ask), ("deny", deny)] {
+        if items.is_empty() {
+            continue;
+        }
+        out.push(Line::from(Span::styled(
+            format!("{level} : {}", items.join(" · ")),
+            Style::default().fg(palette::TEXT),
+        )));
+    }
+    out
+}
+
 /// Construit les lignes du panneau (version compacte).
 ///
 /// Les permissions tiennent sur une ligne. Le provider et le modèle sont
@@ -138,14 +172,9 @@ pub fn build_lines(info: &ContextInfo) -> Vec<Line<'static>> {
     }
 
     out.push(section("RÈGLES ACTIVES"));
-    out.push(Line::from(Span::styled(
-        "ask : write · shell · delete",
-        Style::default().fg(palette::TEXT),
-    )));
-    out.push(Line::from(Span::styled(
-        "deny : network outbound",
-        Style::default().fg(palette::TEXT),
-    )));
+    for line in rules_lines(info) {
+        out.push(line);
+    }
 
     if info.snapshot_available {
         out.push(Line::from(Span::styled(
@@ -233,6 +262,37 @@ mod tests {
             "panneau trop haut : {} lignes",
             lines.len()
         );
+    }
+
+    #[test]
+    fn rules_follow_real_policies() {
+        // Réseau en `Ask` : la règle doit dire `ask`, jamais `deny`.
+        let info = ContextInfo {
+            network: Policy::Ask,
+            ..Default::default()
+        };
+        let joined: String = build_lines(&info)
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.clone()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("ask : write · shell · network"));
+        assert!(!joined.contains("deny : network outbound"));
+    }
+
+    #[test]
+    fn rules_omit_empty_levels() {
+        let info = ContextInfo {
+            read: Policy::Allow,
+            write: Policy::Allow,
+            shell: Policy::Allow,
+            network: Policy::Allow,
+            ..Default::default()
+        };
+        let lines = rules_lines(&info);
+        assert_eq!(lines.len(), 1, "un seul niveau : allow");
+        let text: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, "allow : read · write · shell · network");
     }
 
     #[test]
