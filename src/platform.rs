@@ -414,6 +414,31 @@ pub fn open_file(path: &str) -> std::io::Result<std::process::Child> {
     }
 }
 
+/// Force la page de code de la console Windows en UTF-8 (65001).
+///
+/// La console Windows démarre en page de code OEM (437, 850…). Ratatui écrit
+/// des octets UTF-8 bruts : sans ce réglage, les emoji et les accents sont
+/// décodés en OEM et s'affichent en mojibake (`?`, `Ã©`…). Sur Unix, le
+/// terminal est déjà en UTF-8 : la fonction ne fait rien.
+#[cfg(windows)]
+pub fn set_utf8_output() {
+    const CP_UTF8: u32 = 65001;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetConsoleOutputCP(cp: u32) -> i32;
+        fn SetConsoleCP(cp: u32) -> i32;
+    }
+
+    unsafe {
+        let _ = SetConsoleOutputCP(CP_UTF8);
+        let _ = SetConsoleCP(CP_UTF8);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_utf8_output() {}
+
 /// Désactive le mode « QuickEdit » de la console Windows.
 ///
 /// QuickEdit met la sortie en pause dès qu'on clique ou sélectionne dans la
@@ -479,6 +504,69 @@ pub fn restore_mouse_capture() {
         // souris. On les renvoie : inoffensif si elles sont déjà actives.
         let _ = crossterm::execute!(std::io::stdout(), EnableMouseCapture);
     }
+}
+
+/// Garde-fou de terminal : remet le TTY dans un état propre quoi qu'il arrive.
+///
+/// Sans lui, une sortie anormale (panic, `?` remonté, `process::exit`) saute le
+/// code de nettoyage de la TUI. Le terminal reste alors en mode souris : les
+/// séquences SGR (`ESC[<b;x;yM`) s'affichent dans le chat et le clic ne marche
+/// plus. Le `Drop` coupe la capture souris, le collage bracketed et le mode
+/// brut, puis restaure l'écran alterné.
+///
+/// Le garde-fou est **idempotent** : `disarm()` avant une sortie propre évite
+/// un double nettoyage.
+pub struct TerminalGuard {
+    armed: bool,
+}
+
+impl TerminalGuard {
+    /// Arme le garde-fou. À appeler juste après `ratatui::init()`.
+    pub fn arm() -> Self {
+        Self { armed: true }
+    }
+
+    /// Désarme : la sortie propre a déjà nettoyé le terminal.
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        restore_terminal();
+    }
+}
+
+/// Remet le terminal en état utilisable. Idempotent, sans effet si le TTY
+/// n'est pas un terminal.
+pub fn restore_terminal() {
+    use crossterm::event::{DisableBracketedPaste, DisableMouseCapture};
+    let mut out = std::io::stdout();
+    // Ignore les erreurs : on est souvent déjà en train de dérouler un panic.
+    let _ = crossterm::execute!(out, DisableMouseCapture, DisableBracketedPaste);
+    let _ = crossterm::terminal::disable_raw_mode();
+    ratatui::restore();
+}
+
+/// Installe un panic hook qui restaure le terminal avant d'afficher le panic.
+///
+/// Le hook par défaut écrit sur stderr sans nettoyer : le message se perd dans
+/// l'écran alterné et le terminal reste cassé. Ici on restaure d'abord, puis on
+/// laisse le hook précédent parler (message + backtrace habituels).
+pub fn install_panic_hook() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore_terminal();
+            previous(info);
+        }));
+    });
 }
 
 /// Interpréteur Python. Priorité : `$ZER0_PYTHON`, puis le venv STT

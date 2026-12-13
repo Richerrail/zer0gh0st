@@ -377,7 +377,14 @@ pub async fn run(
             Some(format!("⚠ thème de couleurs ignoré : {e}"))
         }
     };
+    // Panic hook d'abord : toute sortie anormale doit restaurer le terminal.
+    crate::platform::install_panic_hook();
     let mut terminal = ratatui::init();
+    // Garde-fou : coupe souris/collage/mode brut même si on sort par panic.
+    let mut term_guard = crate::platform::TerminalGuard::arm();
+    // Console Windows : page de code UTF-8 avant tout rendu, sinon les emoji
+    // et les accents sortent en mojibake (page OEM 437/850).
+    crate::platform::set_utf8_output();
     // ConPTY/console Windows : QuickEdit gèle la sortie jusqu'à une touche.
     crate::platform::disable_quick_edit();
     // Active les confirmations interactives (brief §9). Sans ça, le moteur
@@ -740,12 +747,9 @@ pub async fn run(
 
     // Plus de confirmations interactives après la TUI (répond Cancel au pending).
     crate::confirm::detach_ui();
-    let _ = crossterm::execute!(
-        std::io::stdout(),
-        crossterm::event::DisableMouseCapture,
-        crossterm::event::DisableBracketedPaste
-    );
-    ratatui::restore();
+    // Nettoyage unique : le garde-fou est désarmé, il ne fera rien au Drop.
+    term_guard.disarm();
+    crate::platform::restore_terminal();
     result
 }
 
