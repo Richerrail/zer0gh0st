@@ -1,3 +1,15 @@
+## v0.9.91 — Pastille Net fidèle à la politique réseau (2026-12-12)
+
+- **fix(tui)** : la pastille `Net` du panneau Contexte reflète la **politique
+  réseau réelle**. Elle était rouge en permanence, alors que `caps.http.get`
+  passe et `caps.http.post` demande confirmation. `network` vaut désormais
+  `Ask` quand `code_exec` est actif, `Deny` sinon.
+- **fix(tui)** : les lignes « RÈGLES ACTIVES » **dérivent des politiques**
+  (allow/ask/deny) au lieu de chaînes littérales. Les niveaux vides sont omis.
+  La ligne `deny : network outbound` ne s'affiche plus à tort.
+- **test(tui)** : 2 tests de non-régression — `rules_follow_real_policies`,
+  `rules_omit_empty_levels`.
+
 ## v0.9.9 — Avis de mise à jour, sidebar redimensionnable, OCR multiplateforme (2026-12-08)
 
 - **feat(update)** : avis de nouvelle version **au démarrage**. Vérification
