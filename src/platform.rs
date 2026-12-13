@@ -549,7 +549,7 @@ pub fn restore_terminal() {
     // Ignore les erreurs : on est souvent déjà en train de dérouler un panic.
     let _ = crossterm::execute!(out, DisableMouseCapture, DisableBracketedPaste);
     let _ = crossterm::terminal::disable_raw_mode();
-    let _ = ratatui::restore();
+    ratatui::restore();
 }
 
 /// Installe un panic hook qui restaure le terminal avant d'afficher le panic.
