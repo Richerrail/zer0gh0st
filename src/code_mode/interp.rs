@@ -573,15 +573,21 @@ mod tests {
             d.replace('\\', "/")
         );
         let out = run_t(&script, &d).unwrap();
-        assert_eq!(out, "true|2|5|false|true", "liste = tableau d'objets: {out}");
+        assert_eq!(
+            out, "true|2|5|false|true",
+            "liste = tableau d'objets: {out}"
+        );
     }
 
     #[test]
     fn fs_read_on_binary_gives_a_clear_error() {
         let d = wd();
         std::fs::write(format!("{d}/b.bin"), [0xff, 0xfe, 0x00, 0x01]).unwrap();
-        let e = run_t(&format!("caps.fs.read('{}/b.bin')", d.replace('\\', "/")), &d)
-            .unwrap_err();
+        let e = run_t(
+            &format!("caps.fs.read('{}/b.bin')", d.replace('\\', "/")),
+            &d,
+        )
+        .unwrap_err();
         assert!(e.contains("binaire"), "message explicite attendu: {e}");
     }
 
