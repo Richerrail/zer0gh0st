@@ -16,7 +16,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::oneshot;
 
 use crate::mods;
+#[allow(unused_imports)]
 use crate::util::cosine;
+#[allow(unused_imports)]
+use crate::util::cosine_le_bytes;
 
 /// Fichier SQLite de la base de connaissance.
 ///
@@ -378,6 +381,9 @@ pub(crate) fn open() -> Result<Connection> {
     }
 
     drop(map);
+    // I/O mappe en memoire : accelere les gros scans de BLOB (recherche
+    // vectorielle). Best effort : ignore si la plateforme ne le supporte pas.
+    let _ = c.pragma_update(None, "mmap_size", 256i64 * 1024 * 1024);
     Ok(c)
 }
 
@@ -617,6 +623,7 @@ fn init(c: &Connection) -> Result<()> {
              embedder     TEXT NOT NULL,
              vector       BLOB NOT NULL
          );
+         CREATE INDEX IF NOT EXISTS embeddings_embedder ON embeddings(embedder);
          CREATE TABLE IF NOT EXISTS ingest_state(
              source   TEXT PRIMARY KEY,
              mtime_ns INTEGER NOT NULL,
@@ -1301,10 +1308,9 @@ fn by_score_desc(a: &(i64, f32), b: &(i64, f32)) -> std::cmp::Ordering {
 /// Nombre de vecteurs lus par paquet pendant une recherche.
 const VECTOR_SCAN_BATCH: usize = 4096;
 
-/// Lit les embeddings par paquets et ne conserve que le top-k.
-///
-/// L'ancienne version collectait **tous** les BLOB (`Vec<(i64, Vec<u8>)>`)
-/// avant de scorer : mémoire et allocations proportionnelles à la base.
+/// Lit les embeddings par paquets dans un **buffer contigu** (ids + offsets +
+/// octets), puis score en parallele. Aucune allocation par ligne : l'ancienne
+/// version faisait `r.get::<Vec<u8>>()` (un `Vec` par vecteur).
 fn top_k_by_cosine(
     c: &Connection,
     embedder: &str,
@@ -1316,20 +1322,35 @@ fn top_k_by_cosine(
     }
     let mut stmt = c.prepare("SELECT knowledge_id, vector FROM embeddings WHERE embedder = ?1")?;
     let mut rows = stmt.query(params![embedder])?;
-    let mut batch: Vec<(i64, Vec<u8>)> = Vec::with_capacity(VECTOR_SCAN_BATCH);
+
+    let mut ids: Vec<i64> = Vec::with_capacity(VECTOR_SCAN_BATCH);
+    let mut offsets: Vec<usize> = Vec::with_capacity(VECTOR_SCAN_BATCH + 1);
+    let mut bytes: Vec<u8> = Vec::new();
     let mut top: Vec<(i64, f32)> = Vec::with_capacity(limit.saturating_add(VECTOR_SCAN_BATCH));
+
     loop {
-        batch.clear();
-        while batch.len() < VECTOR_SCAN_BATCH {
+        ids.clear();
+        offsets.clear();
+        bytes.clear();
+        offsets.push(0);
+        while ids.len() < VECTOR_SCAN_BATCH {
             match rows.next()? {
-                Some(r) => batch.push((r.get(0)?, r.get(1)?)),
+                Some(r) => {
+                    ids.push(r.get(0)?);
+                    let blob = match r.get_ref(1)? {
+                        rusqlite::types::ValueRef::Blob(b) => b,
+                        _ => &[][..],
+                    };
+                    bytes.extend_from_slice(blob);
+                    offsets.push(bytes.len());
+                }
                 None => break,
             }
         }
-        if batch.is_empty() {
+        if ids.is_empty() {
             break;
         }
-        top.extend(score_rows(qv, &batch));
+        top.extend(score_contiguous(qv, &ids, &offsets, &bytes));
         if top.len() > limit {
             top.select_nth_unstable_by(limit, by_score_desc);
             top.truncate(limit);
@@ -1339,42 +1360,67 @@ fn top_k_by_cosine(
     Ok(top)
 }
 
-/// Score cosinus des embeddings. Décode chaque BLOB dans un buffer réutilisé
-/// (pas de `Vec` par ligne) et répartit le travail sur plusieurs threads
-/// au-delà d'un seuil. Le résultat reste dans l'ordre des lignes.
-fn score_rows(qv: &[f32], rows: &[(i64, Vec<u8>)]) -> Vec<(i64, f32)> {
-    fn score_into(qv: &[f32], part: &[(i64, Vec<u8>)], out: &mut Vec<(i64, f32)>) {
-        let mut buf = Vec::with_capacity(qv.len());
-        for (id, blob) in part {
-            buf.clear();
-            buf.extend(
-                blob.as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| f32::from_le_bytes(*c)),
-            );
-            out.push((*id, cosine(qv, &buf)));
+/// Score cosinus d'un paquet contigu : `bytes[offsets[i]..offsets[i+1]]` est le
+/// BLOB du vecteur `ids[i]`. Repartit le travail sur plusieurs threads au-dela
+/// d'un seuil ; le resultat reste dans l'ordre des lignes.
+fn score_contiguous(qv: &[f32], ids: &[i64], offsets: &[usize], bytes: &[u8]) -> Vec<(i64, f32)> {
+    fn score_range(
+        qv: &[f32],
+        ids: &[i64],
+        offsets: &[usize],
+        bytes: &[u8],
+        range: std::ops::Range<usize>,
+        out: &mut Vec<(i64, f32)>,
+    ) {
+        // x86_64 little-endian : cosinus fusionne directement sur les octets du
+        // BLOB (aucun Vec<f32> intermediaire). Ailleurs : decode + cosinus
+        // vectorise (NEON/repli).
+        #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+        {
+            for i in range {
+                out.push((
+                    ids[i],
+                    cosine_le_bytes(qv, &bytes[offsets[i]..offsets[i + 1]]),
+                ));
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_endian = "little")))]
+        {
+            let mut buf = Vec::with_capacity(qv.len());
+            for i in range {
+                let blob = &bytes[offsets[i]..offsets[i + 1]];
+                buf.clear();
+                buf.extend(
+                    blob.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from_le_bytes(*c)),
+                );
+                out.push((ids[i], cosine(qv, &buf)));
+            }
         }
     }
 
+    let n = ids.len();
     let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
+        .map(|x| x.get())
         .unwrap_or(1)
         .min(PARALLEL_SCORE_MAX_THREADS);
-    if rows.len() < PARALLEL_SCORE_MIN || threads <= 1 {
-        let mut out = Vec::with_capacity(rows.len());
-        score_into(qv, rows, &mut out);
+    if n < PARALLEL_SCORE_MIN || threads <= 1 {
+        let mut out = Vec::with_capacity(n);
+        score_range(qv, ids, offsets, bytes, 0..n, &mut out);
         return out;
     }
-    let chunk = rows.len().div_ceil(threads);
-    let mut out = Vec::with_capacity(rows.len());
+    let chunk = n.div_ceil(threads);
+    let mut out = Vec::with_capacity(n);
     std::thread::scope(|scope| {
-        let handles: Vec<_> = rows
-            .chunks(chunk)
-            .map(|part| {
+        let handles: Vec<_> = (0..n)
+            .step_by(chunk)
+            .map(|start| {
+                let end = (start + chunk).min(n);
                 scope.spawn(move || {
-                    let mut local = Vec::with_capacity(part.len());
-                    score_into(qv, part, &mut local);
+                    let mut local = Vec::with_capacity(end - start);
+                    score_range(qv, ids, offsets, bytes, start..end, &mut local);
                     local
                 })
             })
@@ -1386,6 +1432,247 @@ fn score_rows(qv: &[f32], rows: &[(i64, Vec<u8>)]) -> Vec<(i64, f32)> {
         }
     });
     out
+}
+
+// ---------------------------------------------------------------------------
+// Cache de vecteurs : evite de relire les BLOB a chaque recherche.
+// ---------------------------------------------------------------------------
+
+struct VectorCacheData {
+    ids: Vec<i64>,
+    offsets: Vec<usize>,
+    bytes: Vec<u8>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DbVersion {
+    main_ns: u128,
+    main_len: u64,
+    wal_ns: u128,
+    wal_len: u64,
+}
+
+struct VectorCacheEntry {
+    embedder: String,
+    version: DbVersion,
+    data: Arc<VectorCacheData>,
+}
+
+static VECTOR_CACHE: OnceLock<Mutex<Option<VectorCacheEntry>>> = OnceLock::new();
+
+fn file_version(p: &Path) -> (u128, u64) {
+    match std::fs::metadata(p) {
+        Ok(md) => {
+            let len = md.len();
+            let ns = md
+                .modified()
+                .ok()
+                .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (ns, len)
+        }
+        Err(_) => (0, 0),
+    }
+}
+
+/// Version de la base. **Inclut le fichier `-wal`** : en mode WAL, les commits
+/// n'ecrivent pas forcement dans `knowledge.db` avant checkpoint, donc se fier
+/// au seul fichier principal donnerait des vecteurs perimes.
+fn db_version(p: &Path) -> DbVersion {
+    let (main_ns, main_len) = file_version(p);
+    let wal = PathBuf::from(format!("{}-wal", p.to_string_lossy()));
+    let (wal_ns, wal_len) = file_version(&wal);
+    DbVersion {
+        main_ns,
+        main_len,
+        wal_ns,
+        wal_len,
+    }
+}
+
+fn vector_cache_limit_bytes() -> u64 {
+    crate::util::env_u64("ZER0_VECTOR_CACHE_MAX_MB", 256, 0).saturating_mul(1024 * 1024)
+}
+
+/// Estimation de la taille des vecteurs d'un embedder (1er LENGTH x nb lignes).
+fn embeddings_bytes_estimate(c: &Connection, embedder: &str) -> Option<u64> {
+    let per: i64 = c
+        .query_row(
+            "SELECT LENGTH(vector) FROM embeddings WHERE embedder = ?1 LIMIT 1",
+            params![embedder],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()?;
+    if per <= 0 {
+        return Some(0);
+    }
+    let count: i64 = c
+        .query_row(
+            "SELECT COUNT(*) FROM embeddings WHERE embedder = ?1",
+            params![embedder],
+            |r| r.get(0),
+        )
+        .ok()?;
+    Some((per as u64).saturating_mul(count.max(0) as u64))
+}
+
+fn load_embeddings_contiguous(c: &Connection, embedder: &str) -> Result<VectorCacheData> {
+    let mut stmt = c.prepare("SELECT knowledge_id, vector FROM embeddings WHERE embedder = ?1")?;
+    let mut rows = stmt.query(params![embedder])?;
+    let mut ids: Vec<i64> = Vec::new();
+    let mut offsets: Vec<usize> = Vec::with_capacity(1);
+    let mut bytes: Vec<u8> = Vec::new();
+    offsets.push(0);
+    while let Some(r) = rows.next()? {
+        ids.push(r.get(0)?);
+        let blob = match r.get_ref(1)? {
+            rusqlite::types::ValueRef::Blob(b) => b,
+            _ => &[][..],
+        };
+        bytes.extend_from_slice(blob);
+        offsets.push(bytes.len());
+    }
+    Ok(VectorCacheData {
+        ids,
+        offsets,
+        bytes,
+    })
+}
+
+/// Recherche vectorielle avec cache en memoire, invalide par version de la base
+/// (`knowledge.db` **et** `-wal`). Un seul embedder est couvert ; borne par
+/// `ZER0_VECTOR_CACHE_MAX_MB` (defaut 256, 0 = desactive).
+fn top_k_cached(
+    c: &Connection,
+    db_path: &Path,
+    embedder: &str,
+    qv: &[f32],
+    limit: usize,
+) -> Result<Vec<(i64, f32)>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let cap = vector_cache_limit_bytes();
+    if cap == 0 {
+        return top_k_by_cosine(c, embedder, qv, limit);
+    }
+    let version = db_version(db_path);
+    let cache = VECTOR_CACHE.get_or_init(|| Mutex::new(None));
+
+    let hit = {
+        let g = cache.lock().unwrap_or_else(|e| e.into_inner());
+        match g.as_ref() {
+            Some(e) if e.embedder == embedder && e.version == version => Some(e.data.clone()),
+            _ => None,
+        }
+    };
+
+    let data = match hit {
+        Some(d) => d,
+        None => {
+            // Trop gros pour le cache : on garde le scan par paquets (memoire bornee).
+            if let Some(est) = embeddings_bytes_estimate(c, embedder) {
+                if est > cap {
+                    return top_k_by_cosine(c, embedder, qv, limit);
+                }
+            }
+            let d = Arc::new(load_embeddings_contiguous(c, embedder)?);
+            if d.bytes.len() as u64 <= cap {
+                let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+                *g = Some(VectorCacheEntry {
+                    embedder: embedder.to_string(),
+                    version,
+                    data: d.clone(),
+                });
+            }
+            d
+        }
+    };
+
+    let mut top = score_contiguous(qv, &data.ids, &data.offsets, &data.bytes);
+    if top.len() > limit {
+        top.select_nth_unstable_by(limit, by_score_desc);
+        top.truncate(limit);
+    }
+    top.sort_by(by_score_desc);
+    Ok(top)
+}
+
+/// Préchauffe le cache de vecteurs depuis une connexion déjà ouverte.
+/// Best-effort : ne stocke rien si la base est trop grosse ou change pendant la
+/// lecture (re-vérification de version avant stockage).
+fn prewarm_vector_cache(c: &Connection, db: &Path, embedder: &str, cap: u64) -> Result<()> {
+    let version = db_version(db);
+    let cache = VECTOR_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let g = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = g.as_ref() {
+            if e.embedder == embedder && e.version == version {
+                return Ok(());
+            }
+        }
+    }
+    if let Some(est) = embeddings_bytes_estimate(c, embedder) {
+        if est > cap {
+            return Ok(());
+        }
+    }
+    let data = Arc::new(load_embeddings_contiguous(c, embedder)?);
+    if data.bytes.len() as u64 > cap {
+        return Ok(());
+    }
+    // La base a pu changer pendant la lecture : ne pas cacher du périmé.
+    if db_version(db) != version {
+        return Ok(());
+    }
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some(VectorCacheEntry {
+        embedder: embedder.to_string(),
+        version,
+        data,
+    });
+    Ok(())
+}
+
+/// Lance un thread dédié qui préchauffe le cache de vecteurs (si un embedder
+/// est configuré et que la base tient sous le plafond mémoire). Une seule fois
+/// par process ; les erreurs sont journalisées, jamais fatales.
+pub fn spawn_vector_cache_warm() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let Some(embedder) = crate::memory::embedder_id() else {
+            return;
+        };
+        let cap = vector_cache_limit_bytes();
+        if cap == 0 {
+            return;
+        }
+        let db = db_path();
+        if !db.is_file() {
+            return;
+        }
+        std::thread::spawn(move || {
+            if let Ok(c) = open() {
+                if let Err(e) = prewarm_vector_cache(&c, &db, &embedder, cap) {
+                    crate::logging::log_warn(
+                        "vector_cache_warm_failed",
+                        serde_json::json!({ "error": e.to_string() }),
+                    );
+                }
+            }
+        });
+    });
+}
+
+#[cfg(test)]
+fn vector_cache_warm_for(embedder: &str, db: &Path) -> bool {
+    let version = db_version(db);
+    let cache = VECTOR_CACHE.get_or_init(|| Mutex::new(None));
+    let g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    matches!(g.as_ref(), Some(e) if e.embedder == embedder && e.version == version)
 }
 
 /// Partie 100 % synchrone de la recherche (exécutée hors du runtime async).
@@ -1405,7 +1692,8 @@ fn search_blocking(
 
     match (embedder, qv) {
         (Some(embedder), Some(qv)) => {
-            if let Ok(vec_scores) = top_k_by_cosine(&c, &embedder, &qv, limit) {
+            let db = db_path();
+            if let Ok(vec_scores) = top_k_cached(&c, &db, &embedder, &qv, limit) {
                 for (id, s) in vec_scores {
                     if let Some(h) = hits.iter_mut().find(|h| h.id == id) {
                         h.score = (h.score + s).max(h.score);
@@ -2885,14 +3173,19 @@ mod tests {
     #[test]
     fn score_rows_is_ordered_and_matches_cosine() {
         let qv = vec![1.0f32, 2.0, 3.0];
-        let rows: Vec<(i64, Vec<u8>)> = (0..600)
-            .map(|i| {
-                let v = vec![i as f32 * 0.01, 1.0, 0.5];
-                (i as i64, f32_to_blob(&v))
-            })
-            .collect();
-        let scored = score_rows(&qv, &rows);
-        assert_eq!(scored.len(), rows.len());
+        let n = 600usize;
+        let mut ids: Vec<i64> = Vec::with_capacity(n);
+        let mut offsets: Vec<usize> = Vec::with_capacity(n + 1);
+        let mut bytes: Vec<u8> = Vec::new();
+        offsets.push(0);
+        for i in 0..n {
+            let v = vec![i as f32 * 0.01, 1.0, 0.5];
+            ids.push(i as i64);
+            bytes.extend_from_slice(&f32_to_blob(&v));
+            offsets.push(bytes.len());
+        }
+        let scored = score_contiguous(&qv, &ids, &offsets, &bytes);
+        assert_eq!(scored.len(), n);
         for (i, (id, score)) in scored.iter().enumerate() {
             assert_eq!(*id, i as i64);
             let v = vec![i as f32 * 0.01, 1.0, 0.5];
@@ -3365,8 +3658,247 @@ mod tests {
         assert_eq!(src, "/b/g.txt");
     }
 
+    /// Mesure le cout d'une recherche vectorielle (lecture BLOB + decode +
+    /// cosinus) vs le nombre de vecteurs. Lancer :
+    /// `cargo test --release bench_vector_search -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_vector_search() {
+        use std::time::Instant;
+
+        let dim = 1024usize;
+        let qv: Vec<f32> = (0..dim)
+            .map(|i| ((i * 37) % 1000) as f32 / 1000.0)
+            .collect();
+        for n in [1_000usize, 10_000, 50_000] {
+            let c = Connection::open_in_memory().unwrap();
+            c.execute_batch(
+                "CREATE TABLE embeddings(
+                     knowledge_id INTEGER PRIMARY KEY,
+                     embedder TEXT NOT NULL,
+                     vector BLOB NOT NULL
+                 );",
+            )
+            .unwrap();
+            c.execute_batch("BEGIN").unwrap();
+            {
+                let mut st = c
+                    .prepare(
+                        "INSERT INTO embeddings(knowledge_id, embedder, vector) VALUES (?1,'e',?2)",
+                    )
+                    .unwrap();
+                let mut blob = Vec::with_capacity(dim * 4);
+                for i in 0..n {
+                    blob.clear();
+                    for j in 0..dim {
+                        blob.extend_from_slice(
+                            &(((i * 31 + j) as f32 * 0.0001).sin()).to_le_bytes(),
+                        );
+                    }
+                    st.execute(params![i as i64, &blob]).unwrap();
+                }
+            }
+            c.execute_batch("COMMIT").unwrap();
+
+            let _ = top_k_by_cosine(&c, "e", &qv, 10).unwrap(); // warmup
+            let iters = 5;
+            let t = Instant::now();
+            for _ in 0..iters {
+                let _ = top_k_by_cosine(&c, "e", &qv, 10).unwrap();
+            }
+            let ms = t.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+            println!("VSEARCH n={n:>6}: {ms:>8.2} ms/query (dim {dim})");
+        }
+    }
+
+    /// Le cache de vecteurs doit etre invalide par la version de la base,
+    /// **y compris via le fichier -wal** (mode WAL).
+    #[test]
+    fn vector_cache_is_invalidated_after_a_write() {
+        let dir = std::env::temp_dir().join(format!(
+            "z0-vcache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("k.db");
+        {
+            let c = Connection::open(&db).unwrap();
+            c.pragma_update(None, "journal_mode", "WAL").unwrap();
+            c.execute_batch(
+                "CREATE TABLE embeddings(
+                     knowledge_id INTEGER PRIMARY KEY,
+                     embedder TEXT NOT NULL,
+                     vector BLOB NOT NULL
+                 );
+                 CREATE INDEX embeddings_embedder ON embeddings(embedder);",
+            )
+            .unwrap();
+            let qv = vec![1.0f32, 0.0, 0.0];
+            {
+                let mut st = c
+                    .prepare(
+                        "INSERT INTO embeddings(knowledge_id, embedder, vector) VALUES (?1,'e',?2)",
+                    )
+                    .unwrap();
+                for i in 0..3i64 {
+                    st.execute(params![i, f32_to_blob(&[0.0, 1.0, 0.0])])
+                        .unwrap();
+                }
+            }
+            let first = top_k_cached(&c, &db, "e", &qv, 10).unwrap();
+            assert_eq!(first.len(), 3, "3 vecteurs attendus");
+
+            // Ecriture : nouveau vecteur identique a la requete -> rang 1.
+            c.execute(
+                "INSERT INTO embeddings(knowledge_id, embedder, vector) VALUES (99,'e',?1)",
+                params![f32_to_blob(&qv)],
+            )
+            .unwrap();
+
+            let second = top_k_cached(&c, &db, "e", &qv, 10).unwrap();
+            assert_eq!(second.len(), 4, "cache non invalide apres ecriture (WAL)");
+            assert_eq!(second[0].0, 99, "le nouveau vecteur doit etre premier");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Le préchauffage (thread dédié) doit remplir le cache sans recherche.
+    #[test]
+    fn prewarm_fills_the_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "z0-vwarm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("k.db");
+        {
+            let c = Connection::open(&db).unwrap();
+            c.pragma_update(None, "journal_mode", "WAL").unwrap();
+            c.execute_batch(
+                "CREATE TABLE embeddings(
+                     knowledge_id INTEGER PRIMARY KEY,
+                     embedder TEXT NOT NULL,
+                     vector BLOB NOT NULL
+                 );
+                 CREATE INDEX embeddings_embedder ON embeddings(embedder);",
+            )
+            .unwrap();
+            {
+                let mut st = c
+                    .prepare(
+                        "INSERT INTO embeddings(knowledge_id, embedder, vector) VALUES (?1,'e',?2)",
+                    )
+                    .unwrap();
+                for i in 0..5i64 {
+                    st.execute(params![i, f32_to_blob(&[1.0, 0.0])]).unwrap();
+                }
+            }
+            assert!(!vector_cache_warm_for("e", &db), "cache deja chaud ?");
+            prewarm_vector_cache(&c, &db, "e", 64 * 1024 * 1024).unwrap();
+            assert!(
+                vector_cache_warm_for("e", &db),
+                "le prewarm n'a pas rempli le cache"
+            );
+            let r = top_k_cached(&c, &db, "e", &[1.0, 0.0], 10).unwrap();
+            assert_eq!(r.len(), 5);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Mesure le cache de vecteurs : 1re requete (froide, remplit le cache) vs
+    /// regime etabli. Lancer :
+    /// `cargo test --release bench_vector_cache -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_vector_cache() {
+        use std::time::Instant;
+
+        let dim = 1024usize;
+        let n = 20_000usize;
+        let qv: Vec<f32> = (0..dim)
+            .map(|i| ((i * 37) % 1000) as f32 / 1000.0)
+            .collect();
+        let dir = std::env::temp_dir().join(format!(
+            "z0-vcbench-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("k.db");
+        {
+            let c = Connection::open(&db).unwrap();
+            c.pragma_update(None, "journal_mode", "WAL").unwrap();
+            c.execute_batch(
+                "CREATE TABLE embeddings(
+                     knowledge_id INTEGER PRIMARY KEY,
+                     embedder TEXT NOT NULL,
+                     vector BLOB NOT NULL
+                 );
+                 CREATE INDEX embeddings_embedder ON embeddings(embedder);",
+            )
+            .unwrap();
+            c.execute_batch("BEGIN").unwrap();
+            {
+                let mut st = c
+                    .prepare(
+                        "INSERT INTO embeddings(knowledge_id, embedder, vector) VALUES (?1,'e',?2)",
+                    )
+                    .unwrap();
+                let mut blob = Vec::with_capacity(dim * 4);
+                for i in 0..n {
+                    blob.clear();
+                    for j in 0..dim {
+                        blob.extend_from_slice(
+                            &(((i * 31 + j) as f32 * 0.0001).sin()).to_le_bytes(),
+                        );
+                    }
+                    st.execute(params![i as i64, &blob]).unwrap();
+                }
+            }
+            c.execute_batch("COMMIT").unwrap();
+
+            c.pragma_update(None, "mmap_size", 256i64 * 1024 * 1024)
+                .ok();
+            let t = Instant::now();
+            let cold = top_k_cached(&c, &db, "e", &qv, 10).unwrap();
+            let cold_ms = t.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(cold.len(), 10);
+
+            let iters = 5;
+            let t = Instant::now();
+            for _ in 0..iters {
+                let _ = top_k_cached(&c, &db, "e", &qv, 10).unwrap();
+            }
+            let warm_ms = t.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+            println!("VCACHE n={n}: cold {cold_ms:.2} ms | warm {warm_ms:.2} ms/query");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn top_k_batches_matches_full_scan() {
+        // Générateur pseudo-aléatoire déterministe (LCG) : évite les vecteurs
+        // quasi colinéaires de `sin(i*31+j)` qui saturent le cosinus à 1.0 et
+        // rendent le top-k indéterminé (ex æquo exacts en f32).
+        fn lcg(state: &mut u64) -> f32 {
+            *state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let bits = (*state >> 40) as u32; // 24 bits de poids fort
+            (bits as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+        }
+
         fn full_scan(c: &Connection, embedder: &str, qv: &[f32], limit: usize) -> Vec<(i64, f32)> {
             let rows: Vec<(i64, Vec<u8>)> = c
                 .prepare("SELECT knowledge_id, vector FROM embeddings WHERE embedder = ?1")
@@ -3375,7 +3907,18 @@ mod tests {
                 .unwrap()
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .unwrap();
-            let mut v = score_rows(qv, &rows);
+            let mut v: Vec<(i64, f32)> = rows
+                .iter()
+                .map(|(id, blob)| {
+                    let buf: Vec<f32> = blob
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from_le_bytes(*c))
+                        .collect();
+                    (*id, cosine(qv, &buf))
+                })
+                .collect();
             if v.len() > limit {
                 v.select_nth_unstable_by(limit, by_score_desc);
                 v.truncate(limit);
@@ -3402,17 +3945,51 @@ mod tests {
                 )
                 .unwrap();
             let mut blob = Vec::with_capacity(dim * 4);
+            let mut state = 0x5EED_1234_ABCD_0001u64;
             for i in 0..n {
                 blob.clear();
-                for j in 0..dim {
-                    blob.extend_from_slice(&(((i * 31 + j) as f32 * 0.0001).sin()).to_le_bytes());
+                for _ in 0..dim {
+                    blob.extend_from_slice(&lcg(&mut state).to_le_bytes());
                 }
                 st.execute(params![i as i64, &blob]).unwrap();
             }
         }
         c.execute_batch("COMMIT").unwrap();
 
-        let qv: Vec<f32> = (0..dim).map(|i| (i as f32 * 0.001).cos()).collect();
+        let mut state = 0xC0FF_EE00_1234_5678u64;
+        let qv: Vec<f32> = (0..dim).map(|_| lcg(&mut state)).collect();
+
+        // Garde-fou : les scores doivent être distincts, sinon le top-k est
+        // indéterminé et le test ne prouve rien.
+        let all: Vec<f32> = {
+            let rows: Vec<Vec<u8>> = c
+                .prepare("SELECT vector FROM embeddings WHERE embedder = 'e'")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap();
+            rows.iter()
+                .map(|blob| {
+                    let buf: Vec<f32> = blob
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from_le_bytes(*c))
+                        .collect();
+                    cosine(&qv, &buf)
+                })
+                .collect()
+        };
+        let mut uniq = all.clone();
+        uniq.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        uniq.dedup();
+        assert!(
+            uniq.len() > n / 2,
+            "scores trop redondants ({} uniques / {n}) : top-k indéterminé",
+            uniq.len()
+        );
+
         let expected = full_scan(&c, "e", &qv, limit);
         let got = top_k_by_cosine(&c, "e", &qv, limit).unwrap();
         assert_eq!(expected.len(), got.len());

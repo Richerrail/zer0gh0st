@@ -59,6 +59,9 @@ run-zer0-gw.ps1
 
 *.zer0.bak
 
+# Residus du script de remplacement de binaire (build local)
+replace-binary.*
+
 # sous-crate zer0fun-api (artefacts de build)
 /zer0fun-api/target
 /zer0fun-api/Cargo.lock

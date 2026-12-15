@@ -359,46 +359,102 @@ fn is_local_embedder(model: &str) -> bool {
 /// texte stocke dans `knowledge` reste **intact** : seule la requete
 /// d'embedding est normalisee. Les providers distants ne sont pas touches.
 pub fn sanitize_for_local_embedder(text: &str) -> Cow<'_, str> {
-    const NS: &[char] = &[
-        '\u{2026}', // ellipsis
-        '\u{00b2}', // exposant 2
-        '\u{00b3}', // exposant 3
-        '\u{2070}', '\u{00b9}', '\u{2074}', '\u{2075}', '\u{2076}', '\u{2077}', '\u{2078}',
-        '\u{2079}',
-    ];
-    let needs = text.chars().any(|ch| {
-        ch == '\n'
-            || ch == '\r'
-            || ch == '\t'
-            || ch == '\u{0b}'
-            || ch == '\u{0c}'
-            || NS.contains(&ch)
-    });
-    if !needs {
+    if !text.chars().any(needs_sanitize) {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len() + 8);
     for ch in text.chars() {
-        match ch {
-            '\n' | '\r' | '\t' | '\u{0b}' | '\u{0c}' => out.push(' '),
-            '\u{2026}' => out.push_str("..."),
-            '\u{00b2}' => out.push('2'),
-            '\u{00b3}' => out.push('3'),
-            '\u{2070}' => out.push('0'),
-            '\u{00b9}' => out.push('1'),
-            '\u{2074}' => out.push('4'),
-            '\u{2075}' => out.push('5'),
-            '\u{2076}' => out.push('6'),
-            '\u{2077}' => out.push('7'),
-            '\u{2078}' => out.push('8'),
-            '\u{2079}' => out.push('9'),
-            _ => out.push(ch),
+        push_ascii_fallback(&mut out, ch, false);
+    }
+    Cow::Owned(collapse_spaces(&out))
+}
+
+/// Vrai si le caractere doit etre remplace avant l'appel a l'embedder local.
+///
+/// Liste mesuree sur `llama-server` b13004 : blancs verticaux, espaces
+/// Unicode, exposants, indices, fractions, prime, ellipsis, TM.
+fn needs_sanitize(ch: char) -> bool {
+    matches!(
+        ch,
+        '\n' | '\r' | '\t' | '\u{0b}' | '\u{0c}'
+            | '\u{00a0}' | '\u{1680}' | '\u{180e}'
+            | '\u{2000}'..='\u{200d}'
+            | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}'
+            | '\u{00aa}' | '\u{00ba}' | '\u{00b2}' | '\u{00b3}' | '\u{00b4}' | '\u{00b9}'
+            | '\u{00bc}' | '\u{00bd}' | '\u{00be}'
+            | '\u{02dc}' | '\u{2011}' | '\u{2026}' | '\u{2033}' | '\u{2034}' | '\u{2122}'
+            | '\u{2153}' | '\u{2154}'
+            | '\u{2070}'..='\u{207c}'
+            | '\u{2080}'..='\u{2082}'
+    )
+}
+
+/// Ecrit `ch` dans `out`, avec un equivalent ASCII si le serveur le refuse.
+///
+/// En mode `strict`, tout caractere non-ASCII sans equivalence connue devient
+/// `?`. Sinon il est conserve tel quel.
+fn push_ascii_fallback(out: &mut String, ch: char, strict: bool) {
+    let before = out.len();
+    match ch {
+        '\n'
+        | '\r'
+        | '\t'
+        | '\u{0b}'
+        | '\u{0c}'
+        | '\u{00a0}'
+        | '\u{1680}'
+        | '\u{180e}'
+        | '\u{2000}'..='\u{200d}'
+        | '\u{2028}'
+        | '\u{2029}'
+        | '\u{202f}'
+        | '\u{205f}'
+        | '\u{3000}'
+        | '\u{feff}' => out.push(' '),
+        '\u{00aa}' => out.push('a'),
+        '\u{00ba}' => out.push('o'),
+        '\u{00b2}' => out.push('2'),
+        '\u{00b3}' => out.push('3'),
+        '\u{00b9}' => out.push('1'),
+        '\u{00b4}' => out.push('\''),
+        '\u{00bc}' => out.push_str("1/4"),
+        '\u{00bd}' => out.push_str("1/2"),
+        '\u{00be}' => out.push_str("3/4"),
+        '\u{02dc}' => out.push('~'),
+        '\u{2011}' => out.push('-'),
+        '\u{2026}' => out.push_str("..."),
+        '\u{2033}' => out.push('"'),
+        '\u{2034}' => out.push_str("'''"),
+        '\u{2122}' => out.push_str("(TM)"),
+        '\u{2153}' => out.push_str("1/3"),
+        '\u{2154}' => out.push_str("2/3"),
+        '\u{2070}' => out.push('0'),
+        '\u{2074}'..='\u{2079}' => {
+            let digit = (ch as u32 - 0x2074 + 4) as u8;
+            out.push((b'0' + digit) as char);
+        }
+        '\u{207a}' => out.push('+'),
+        '\u{207b}' => out.push('-'),
+        '\u{207c}' => out.push('='),
+        '\u{2080}' => out.push('0'),
+        '\u{2081}' => out.push('1'),
+        '\u{2082}' => out.push('2'),
+        _ => {}
+    }
+    if out.len() == before {
+        if strict && !ch.is_ascii() {
+            out.push('?');
+        } else {
+            out.push(ch);
         }
     }
-    // Compacte les espaces multiples crees par la substitution.
-    let mut compact = String::with_capacity(out.len());
+}
+
+/// Compacte les espaces multiples crees par la substitution.
+fn collapse_spaces(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
     let mut prev_space = false;
-    for ch in out.chars() {
+    for ch in s.chars() {
         if ch == ' ' {
             if prev_space {
                 continue;
@@ -407,9 +463,19 @@ pub fn sanitize_for_local_embedder(text: &str) -> Cow<'_, str> {
         } else {
             prev_space = false;
         }
-        compact.push(ch);
+        out.push(ch);
     }
-    Cow::Owned(compact)
+    out
+}
+
+/// Version stricte : tout caractere non-ASCII est remplace. Utilisee en dernier
+/// recours si le serveur local refuse encore la requete normalisee.
+pub fn sanitize_ascii_strict(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        push_ascii_fallback(&mut out, ch, true);
+    }
+    collapse_spaces(&out)
 }
 
 /// Nombre de retries sur erreurs transitoires (0 = désactivé).
@@ -495,6 +561,28 @@ pub async fn embed_for_search(text: &str) -> Result<Vec<f32>> {
     Ok(vector)
 }
 
+/// POSTe un corps `{"model":…,"input":…}` sur `{base}/embeddings`.
+async fn post_embeddings(
+    url: &str,
+    model: &str,
+    key: &Option<String>,
+    input: &serde_json::Value,
+) -> Result<reqwest::Response> {
+    let body = serde_json::json!({ "model": model, "input": input });
+    http_client::send_with_retry(
+        || {
+            let mut req = http_client::HTTP_CLIENT.post(url).json(&body);
+            if let Some(k) = key {
+                req = req.bearer_auth(k.as_str());
+            }
+            req
+        },
+        embed_retry_max(),
+    )
+    .await
+    .map_err(anyhow::Error::from)
+}
+
 async fn embed_with_target(
     text: &str,
     (model, base_url, key): (String, String, Option<String>),
@@ -502,23 +590,18 @@ async fn embed_with_target(
     let url = format!("{}/embeddings", base_url.trim_end_matches('/'));
     // llama-server local casse sur les blancs verticaux et quelques caracteres
     // hors vocabulaire : on normalise la requete, pas le texte stocke.
-    let payload = if is_local_embedder(&model) {
+    let local = is_local_embedder(&model);
+    let payload = if local {
         sanitize_for_local_embedder(text).into_owned()
     } else {
         text.to_string()
     };
-    let body = serde_json::json!({ "model": model, "input": payload });
-    let resp = http_client::send_with_retry(
-        || {
-            let mut req = http_client::HTTP_CLIENT.post(&url).json(&body);
-            if let Some(k) = &key {
-                req = req.bearer_auth(k.as_str());
-            }
-            req
-        },
-        embed_retry_max(),
-    )
-    .await?;
+    let mut resp = post_embeddings(&url, &model, &key, &serde_json::json!(payload)).await?;
+    if local && !resp.status().is_success() {
+        // Dernier recours : ASCII strict, pour ne pas perdre le chunk.
+        let strict = sanitize_ascii_strict(text);
+        resp = post_embeddings(&url, &model, &key, &serde_json::json!(strict)).await?;
+    }
     if !resp.status().is_success() {
         let st = resp.status();
         let t = resp.text().await.unwrap_or_default();
@@ -550,7 +633,8 @@ pub async fn embed_batch(texts: &[String]) -> Result<Vec<Vec<f32>>> {
     let url = format!("{}/embeddings", base_url.trim_end_matches('/'));
     // Meme normalisation que `embed` : le serveur local refuse les blancs
     // verticaux et quelques caracteres hors vocabulaire.
-    let payload: Vec<String> = if is_local_embedder(&model) {
+    let local = is_local_embedder(&model);
+    let payload: Vec<String> = if local {
         texts
             .iter()
             .map(|t| sanitize_for_local_embedder(t).into_owned())
@@ -558,18 +642,12 @@ pub async fn embed_batch(texts: &[String]) -> Result<Vec<Vec<f32>>> {
     } else {
         texts.to_vec()
     };
-    let body = serde_json::json!({ "model": model, "input": payload });
-    let resp = http_client::send_with_retry(
-        || {
-            let mut req = http_client::HTTP_CLIENT.post(&url).json(&body);
-            if let Some(k) = &key {
-                req = req.bearer_auth(k.as_str());
-            }
-            req
-        },
-        embed_retry_max(),
-    )
-    .await?;
+    let mut resp = post_embeddings(&url, &model, &key, &serde_json::json!(payload)).await?;
+    if local && !resp.status().is_success() {
+        // Dernier recours : ASCII strict, pour ne pas perdre les chunks.
+        let strict: Vec<String> = texts.iter().map(|t| sanitize_ascii_strict(t)).collect();
+        resp = post_embeddings(&url, &model, &key, &serde_json::json!(strict)).await?;
+    }
     if !resp.status().is_success() {
         let st = resp.status();
         let t = resp.text().await.unwrap_or_default();
@@ -928,6 +1006,30 @@ mod tests {
             query_cache_put("test-embedder", format!("k{i}"), &[i as f32]);
         }
         let len = query_embed_cache().lock().unwrap().entries.len();
-        assert!(len <= QUERY_EMBED_CACHE_MAX, "cache non borné: {len}");
+        assert!(len <= QUERY_EMBED_CACHE_MAX, "cache non borne: {len}");
+    }
+
+    #[test]
+    fn sanitize_remplace_les_caracteres_refuses_par_llama_server() {
+        let input = "a\u{00a0}b\u{200a}c\u{00b2}d\u{2026}e\u{200b}f\u{feff}g";
+        let out = sanitize_for_local_embedder(input);
+        assert!(out.is_ascii(), "non ASCII restant: {out:?}");
+        assert_eq!(out, "a b c2d...e f g");
+    }
+
+    #[test]
+    fn sanitize_laisse_le_texte_propre_intact() {
+        let input = "Amdahl law: speedup = 1/(1-p)";
+        assert!(matches!(
+            sanitize_for_local_embedder(input),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn sanitize_strict_force_l_ascii() {
+        let out = sanitize_ascii_strict("caf\u{00e9} \u{4e2d}\u{6587}");
+        assert!(out.is_ascii(), "non ASCII restant: {out:?}");
+        assert!(out.starts_with("caf"));
     }
 }
