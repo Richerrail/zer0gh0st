@@ -5,7 +5,6 @@
 # Windows debug/test artifacts (binaires de test clipboard, scripts temporaires)
 *.exe
 *.pdb
-!zer0-*.exe
 src/tui/mod.rs.bak
 
 # Artifacts de debug clipboard Windows (temporaires)
