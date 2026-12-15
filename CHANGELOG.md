@@ -1,3 +1,20 @@
+## v0.9.93 — Merge `friend/main` + correction du test `top_k` (2026-12-13)
+
+- **merge** : intégration de `friend/main` (`2c556c2`) — 7 fichiers, +1771/−195.
+  TUI (panneau Contexte, commandes), `knowledge`, `memory`, `util`, `cli`.
+- **fix(test)** : `knowledge::tests::top_k_batches_matches_full_scan` échouait
+  sur `friend/main` pur. Cause : les vecteurs `sin((i*31+j)*0.0001)` sont quasi
+  colinéaires, le cosinus sature à `1.000000238` et seuls 741 scores sur 2000
+  sont distincts. Le top-10 est saturé d'ex æquo exacts ; `select_nth_unstable_by`
+  étant instable, les deux chemins retiennent des ensembles différents.
+  Le code de production était correct, le test ne prouvait rien.
+- **test(top_k)** : générateur LCG déterministe, 2000 vecteurs de 64 dimensions,
+  scores distincts. Garde-fou ajouté : le test échoue si les scores redeviennent
+  redondants, au lieu de comparer des ids indéterminés.
+- **chore** : suppression des branches locales obsolètes
+  `feat/newbuild-install-pull` et `fix/tui-utf8-windows` (déjà dans `main`).
+- **tests** : 533 verts, 0 rouge.
+
 ## v0.9.92 — Commande `/newbuild`, install Windows avec `git pull` (2026-12-12)
 
 - **feat(tui)** : commande **`/newbuild`** — exécute `git pull --ff-only origin
