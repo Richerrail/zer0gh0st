@@ -13,7 +13,7 @@ ZER0|GH0ST - agent IA en terminal (CLI/TUI)
 | `--model <MODEL>` | Override the model id |
 | `--system-prompt <SYSTEM_PROMPT>` | Override the built-in system prompt |
 | `--no-tools <NO_TOOLS>` | Start without any tools enabled |
-| `--max-tokens <MAX_TOKENS>` | Cap the number of tokens generated per model call. Kept moderate by default: many providers count the *reserved* output against the rate limit, so a huge value burns free-tier quota fast. Les modèles `:free` restent plafonnés à 2048 par `effective_max_tokens` |
+| `--max-tokens <MAX_TOKENS>` | Cap the number of tokens generated per model call. Kept moderate by default: many providers count the *reserved* output against the rate limit, so a huge value burns free-tier quota fast. Les modèles `:free` restent plafonnés à 2048 par `effective_max_tokens`. Défaut porté à 32768 : 16384 tronquait les longues réponses |
 | `--think <THINK>` | Enable the model's reasoning/thinking mode (much slower on weak CPUs) |
 | `--allow-exec <ALLOW_EXEC>` | Start with the shell tool (`code_exec`, F4) enabled |
 | `--resume <RESUME>` | Reprendre la conversation active au démarrage (sinon : nouvelle conversation) |

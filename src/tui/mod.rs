@@ -99,6 +99,10 @@ pub struct App {
     /// `chars().count()` O(n) à chaque token streamé.
     pub streaming_chars: usize,
     pub reasoning_text: String,
+    /// Cache de rendu incremental du stream live.
+    stream_cache: StreamCache,
+    /// Cache de rendu incremental du raisonnement.
+    reason_cache: StreamCache,
     /// Animates the banner (rainbow phase).
     pub anim_phase: u16,
     /// Chat scroll offset from the top, and whether we follow new output.
@@ -169,6 +173,9 @@ pub struct App {
     pub chat_cache: std::collections::HashMap<(usize, u16, u64), Vec<Line<'static>>>,
     /// Nombre de messages au moment où le cache a été vidé pour la dernière fois.
     pub chat_cache_len: usize,
+    /// Cache de rendu des cartes d'outils : (message, largeur, empreinte carte).
+    /// Evite de re-rendre toutes les cartes a chaque frame.
+    pub card_cache: std::collections::HashMap<(usize, u16, u64), Vec<Line<'static>>>,
     /// Empreintes des messages : (hash, longueur du contenu, déplié).
     /// Évite de re-hacher tout l'historique à chaque frame.
     pub fingerprints: Vec<Option<(u64, usize, bool)>>,
@@ -433,6 +440,8 @@ pub async fn run(
         stream_truncated: false,
         streaming_chars: 0,
         reasoning_text: String::new(),
+        stream_cache: StreamCache::default(),
+        reason_cache: StreamCache::default(),
         anim_phase: 0,
         scroll: 0,
         auto_scroll: true,
@@ -471,6 +480,7 @@ pub async fn run(
         block_ranges: Vec::new(),
         chat_cache: std::collections::HashMap::new(),
         chat_cache_len: 0,
+        card_cache: std::collections::HashMap::new(),
         fingerprints: Vec::new(),
         tokens_cache: std::cell::Cell::new(None),
         mode: crate::fun::Mode::Chat,
@@ -5877,6 +5887,7 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
                     c.status = risk::ToolCallStatus::Done { ms: 0 };
                 }
                 app.chat_cache.clear();
+                app.card_cache.clear();
                 app.chat_cache_len = usize::MAX;
             }
         }
@@ -7149,128 +7160,153 @@ fn draw_location(f: &mut Frame, area: Rect) {
     f.render_widget(Paragraph::new(line), area);
 }
 
+// `contains_key`/`insert` : l'API `entry` forcerait a deplacer le gros bloc de
+// rendu dans une closure et a perdre la distinction hit/miss lisible. Le cout
+// est nul (un lookup par message, pas par ligne).
+#[allow(clippy::map_entry)]
 fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) {
+    let t_draw = std::time::Instant::now();
+    let mut cache_hits = 0usize;
+    let mut cache_misses = 0usize;
     let w = area.width as usize;
     let width = area.width;
-    let mut lines: Vec<Line> = Vec::new();
-    lines.push(Line::from(""));
 
-    // Invalidation simple et sûre : tout changement de nombre de messages
-    // (nouveau tour, compaction, chargement de session, /clear) vide le cache.
-    if app.chat_cache_len != app.messages.len() {
+    // Invalidation du cache de messages (inchange).
+    let n_msgs = app.messages.len();
+    if app.chat_cache_len != n_msgs && n_msgs <= app.chat_cache_len {
         app.chat_cache.clear();
-        app.chat_cache_len = app.messages.len();
     }
-    // Garde-fou mémoire : un historique édité peut créer des clés orphelines.
-    if app.chat_cache.len() > 4 * app.messages.len() + 64 {
+    app.chat_cache_len = n_msgs;
+    if app.chat_cache.len() > 4 * n_msgs + 64 {
         app.chat_cache.clear();
-        app.chat_cache_len = app.messages.len();
     }
-    // Les empreintes sont indexées par position : un changement de longueur
-    // invalide tout le vecteur (les indices peuvent être réutilisés).
     if app.fingerprints.len() != app.messages.len() {
         app.fingerprints.clear();
     }
 
-    app.block_ranges.clear();
+    // Passe 1 : s'assurer que chaque message est rendu (cache) et compter ses
+    // lignes. Aucune ligne n'est clonee ici : cout O(nb messages), pas O(lignes).
+    if app.card_cache.len() > 4 * app.card_by_msg.len() + 64 {
+        app.card_cache.clear();
+    }
+    let mut counts: Vec<usize> = Vec::with_capacity(n_msgs);
+    let mut is_block: Vec<bool> = Vec::with_capacity(n_msgs);
+    let mut is_card: Vec<bool> = Vec::with_capacity(n_msgs);
+    let mut keys: Vec<Option<(usize, u16, u64)>> = Vec::with_capacity(n_msgs);
     {
-        // `messages` et `chat_cache` sont deux champs distincts : on les emprunte
-        // séparément (le compilateur ne sait pas le faire via `app`).
         let App {
             messages,
             chat_cache,
-            block_ranges,
+            card_cache,
             card_by_msg,
             fingerprints,
             ..
         } = app;
         for (mi, m) in messages.iter().enumerate() {
-            let text = m.content.clone().unwrap_or_default();
-            let key = (mi, width, fingerprint_cached(fingerprints, mi, m));
-            let start = lines.len();
-
-            // Carte colorée de tool call : on rend le corps wrappé coloré
-            // (barre d'accent à gauche) au lieu de la notice texte.
             if let Some(card) = card_by_msg.get(&mi) {
-                lines.extend(cards::render_card_lines(card, width));
-                block_ranges.push((start as u16, (lines.len() as u16).saturating_sub(1), mi));
+                let key = (mi, width, card_fingerprint(card));
+                let c = if let Some(v) = card_cache.get(&key) {
+                    v.len()
+                } else {
+                    let v = cards::render_card_lines(card, width);
+                    let n = v.len();
+                    card_cache.insert(key, v);
+                    n
+                };
+                counts.push(c);
+                is_block.push(true);
+                is_card.push(true);
+                keys.push(Some(key));
                 continue;
             }
-
-            // Sorties d'outils : repliées par défaut, dépliées bloc par bloc.
-            if m.role == "tool" {
-                if let Some(cached) = chat_cache.get(&key) {
-                    lines.extend(cached.iter().cloned());
-                } else {
-                    let before = lines.len();
+            let text: &str = m.content.as_deref().unwrap_or("");
+            let key = (mi, width, fingerprint_cached(fingerprints, mi, m));
+            if !chat_cache.contains_key(&key) {
+                cache_misses += 1;
+                let mut buf: Vec<Line<'static>> = Vec::new();
+                if m.role == "tool" {
                     let total = text.lines().count();
                     if m.expanded {
                         let capped: String = text.lines().take(200).collect::<Vec<_>>().join("\n");
-                        push_message(&mut lines, &m.role, &capped, w);
+                        push_message(&mut buf, &m.role, &capped, w);
                         if total > 200 {
-                            push_message(&mut lines, "notice", "   … (tronqué à 200 lignes)", w);
+                            push_message(&mut buf, "notice", "   … (tronqué à 200 lignes)", w);
                         }
                     } else {
                         let preview: String = text.lines().take(3).collect::<Vec<_>>().join("\n");
-                        push_message(&mut lines, &m.role, &preview, w);
+                        push_message(&mut buf, &m.role, &preview, w);
                         if total > 3 {
-                            // Sur le thème paper, des hachures de dessin
-                            // technique au lieu de points de suspension.
                             let more = total - 3;
                             let text = if theme::active().id == "paper" {
                                 format!("   ▚▚▚ {more} ligne(s) — clic droit ou Ctrl+O")
                             } else {
                                 format!("   … {more} ligne(s) de plus — clic droit ou Ctrl+O")
                             };
-                            push_message(&mut lines, "notice", &text, w);
+                            push_message(&mut buf, "notice", &text, w);
                         }
                     }
-                    let rendered: Vec<Line<'static>> = lines[before..].to_vec();
-                    chat_cache.insert(key, rendered);
+                } else {
+                    push_message(&mut buf, &m.role, text, w);
                 }
-                block_ranges.push((start as u16, (lines.len() as u16).saturating_sub(1), mi));
-            } else if let Some(cached) = chat_cache.get(&key) {
-                lines.extend(cached.iter().cloned());
+                chat_cache.insert(key, buf);
             } else {
-                let before = lines.len();
-                push_message(&mut lines, &m.role, &text, w);
-                let rendered: Vec<Line<'static>> = lines[before..].to_vec();
-                chat_cache.insert(key, rendered);
+                cache_hits += 1;
             }
+            let c = chat_cache.get(&key).map(|v| v.len()).unwrap_or(0);
+            counts.push(c);
+            is_block.push(m.role == "tool");
+            is_card.push(false);
+            keys.push(Some(key));
         }
     }
 
+    // Rendu du stream (borne) : calcule avant le total pour la fenetre.
+    let mut stream_lines: Vec<Line<'static>> = Vec::new();
     if app.streaming {
-        // Le texte live peut grossir jusqu'à 1,2 Mo. On n'en rend que la fin :
-        // le texte complet reste dans le buffer pour la persistance et le
-        // message final, mais la boucle UI ne re-découpe pas tout à chaque frame.
         if !app.reasoning_text.is_empty() {
-            let reasoning = text_tail(&app.reasoning_text, LIVE_RENDER_BYTES);
-            if reasoning.len() < app.reasoning_text.len() {
-                lines.push(Line::from(Span::styled(
-                    "  … (début du raisonnement masqué à l'écran)",
-                    Style::default().fg(theme::dim()),
-                )));
-            }
-            push_block(&mut lines, " ··· ", theme::dim(), reasoning, w, None, true);
+            let r = render_stream_cached(
+                &mut app.reason_cache,
+                " \u{00b7}\u{00b7}\u{00b7} ",
+                theme::dim(),
+                &app.reasoning_text,
+                w,
+                true,
+            );
+            stream_lines.extend(r);
         }
         let full = app.streaming_text.as_str();
-        let text = if full.is_empty() {
-            "…"
+        if full.is_empty() {
+            push_block(
+                &mut stream_lines,
+                " \u{1f5b3} ",
+                theme::accent(),
+                "\u{2026}",
+                w,
+                None,
+                false,
+            );
         } else {
-            text_tail(full, LIVE_RENDER_BYTES)
-        };
-        if text.len() < full.len() {
-            lines.push(Line::from(Span::styled(
-                "  … (début du stream masqué à l'écran)",
-                Style::default().fg(theme::dim()),
-            )));
+            let r = render_stream_cached(
+                &mut app.stream_cache,
+                " \u{1f5b3} ",
+                theme::accent(),
+                full,
+                w,
+                false,
+            );
+            stream_lines.extend(r);
         }
-        push_block(&mut lines, " 🖳 ", theme::accent(), text, w, None, false);
+    } else {
+        app.stream_cache.active = false;
+        app.reason_cache.active = false;
     }
 
+    // Total = ligne d'entete + messages + stream. Seule la fenetre visible est
+    // rendue : cout par frame borne par la hauteur du chat, pas par l'historique.
+    let msg_lines: usize = counts.iter().sum();
+    let total_lines = 1 + msg_lines + stream_lines.len();
     let inner_h = area.height as usize;
-    let max_scroll = lines.len().saturating_sub(inner_h).min(u16::MAX as usize) as u16;
+    let max_scroll = total_lines.saturating_sub(inner_h).min(u16::MAX as usize) as u16;
     app.max_scroll = max_scroll;
     let scroll = if app.auto_scroll {
         max_scroll
@@ -7281,12 +7317,147 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) {
     app.chat_rect = area;
     app.chat_scroll = scroll;
 
-    let paragraph = Paragraph::new(lines).scroll((scroll, 0));
+    let view_start = scroll as usize;
+    let view_end = (view_start + inner_h).min(total_lines);
+
+    // Passe 2 : cloner UNIQUEMENT les lignes visibles.
+    let mut visible: Vec<Line<'static>> = Vec::with_capacity(inner_h + 2);
+    {
+        let App {
+            chat_cache,
+            card_cache,
+            block_ranges,
+            ..
+        } = app;
+        block_ranges.clear();
+        if view_start == 0 && view_end > view_start {
+            visible.push(Line::from(""));
+        }
+        let mut abs = 1usize;
+        for (mi, &c) in counts.iter().enumerate() {
+            let seg_start = abs;
+            let seg_end = abs + c;
+            if c > 0 && seg_end > view_start && seg_start < view_end {
+                let from = view_start.max(seg_start) - seg_start;
+                let to = view_end.min(seg_end) - seg_start;
+                if is_block[mi] {
+                    block_ranges.push((
+                        seg_start.min(u16::MAX as usize) as u16,
+                        seg_end.saturating_sub(1).min(u16::MAX as usize) as u16,
+                        mi,
+                    ));
+                }
+                if let Some(key) = keys[mi] {
+                    let cached = if is_card[mi] {
+                        card_cache.get(&key)
+                    } else {
+                        chat_cache.get(&key)
+                    };
+                    if let Some(v) = cached {
+                        visible.extend(v[from..to].iter().cloned());
+                    }
+                }
+            }
+            abs = seg_end;
+        }
+    }
+    let stream_start = 1 + msg_lines;
+    if !stream_lines.is_empty()
+        && stream_start < view_end
+        && stream_start + stream_lines.len() > view_start
+    {
+        let from = view_start.max(stream_start) - stream_start;
+        let to = view_end.min(stream_start + stream_lines.len()) - stream_start;
+        visible.extend(stream_lines[from..to].iter().cloned());
+    }
+
+    let n_visible = visible.len();
+    let paragraph = Paragraph::new(visible).scroll((0, 0));
     f.render_widget(paragraph, area);
+
+    let ms = t_draw.elapsed().as_millis();
+    if ms >= 30 {
+        slow_log(&format!(
+            "draw_chat {}ms visible={} total={} hits={} misses={} msgs={} streaming={}",
+            ms,
+            n_visible,
+            total_lines,
+            cache_hits,
+            cache_misses,
+            app.messages.len(),
+            app.streaming
+        ));
+    }
 }
 
 /// Empreinte courte d'un message : invalide le cache si le contenu ou l'état
 /// déplié change. FNV-1a, O(n) mais bien moins cher que re-découper le texte.
+/// Empreinte d'une carte d'outil : invalide son cache de rendu si un champ
+/// change (statut, apercu, portee...). FNV-1a, sans allocation.
+fn card_fingerprint(c: &cards::ToolCard) -> u64 {
+    fn mix(h: &mut u64, b: u8) {
+        *h ^= b as u64;
+        *h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    fn mix_str(h: &mut u64, s: &str) {
+        for &b in s.as_bytes() {
+            mix(h, b);
+        }
+        mix(h, 0xff);
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    mix_str(&mut h, &c.id);
+    mix_str(&mut h, &c.verb);
+    mix_str(&mut h, &c.target);
+    mix(
+        &mut h,
+        match c.risk {
+            risk::RiskLevel::ReadOnly => 0,
+            risk::RiskLevel::Write => 1,
+            risk::RiskLevel::Delete => 2,
+            risk::RiskLevel::Network => 3,
+            risk::RiskLevel::Shell => 4,
+        },
+    );
+    match &c.status {
+        risk::ToolCallStatus::Pending => mix(&mut h, 10),
+        risk::ToolCallStatus::AwaitingConfirmation => mix(&mut h, 11),
+        risk::ToolCallStatus::Running => mix(&mut h, 12),
+        risk::ToolCallStatus::Done { ms } => {
+            mix(&mut h, 13);
+            for b in ms.to_le_bytes() {
+                mix(&mut h, b);
+            }
+        }
+        risk::ToolCallStatus::Failed(m) => {
+            mix(&mut h, 14);
+            mix_str(&mut h, m);
+        }
+        risk::ToolCallStatus::Blocked(m) => {
+            mix(&mut h, 15);
+            mix_str(&mut h, m);
+        }
+    }
+    match &c.scope {
+        Some(x) => {
+            mix(&mut h, 20);
+            mix_str(&mut h, x);
+        }
+        None => mix(&mut h, 21),
+    }
+    match &c.cwd {
+        Some(x) => {
+            mix(&mut h, 30);
+            mix_str(&mut h, x);
+        }
+        None => mix(&mut h, 31),
+    }
+    for p in &c.preview {
+        mix_str(&mut h, p);
+    }
+    h
+}
+
 fn fingerprint(m: &ChatMessage) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |b: u8| {
@@ -7443,7 +7614,7 @@ pub(crate) fn summarize_tool_call(name: &str, args: &str) -> String {
     }
 }
 
-fn push_message(lines: &mut Vec<Line>, role: &str, text: &str, w: usize) {
+fn push_message(lines: &mut Vec<Line<'static>>, role: &str, text: &str, w: usize) {
     // Fond coloré par nature (maquette) : user=bleu, tool succès=vert,
     // tool erreur=rouge, assistant=neutre.
     const USER_BG: Color = Color::Rgb(30, 50, 80);
@@ -7488,7 +7659,7 @@ fn tool_is_error(text: &str) -> bool {
 /// Rend un message : marqueur coloré + texte, avec fond optionnel (bloc) et
 /// coloration légère (`code` et **gras**). Les blocs ``` sont affichés en surbrillance.
 fn push_block(
-    lines: &mut Vec<Line>,
+    lines: &mut Vec<Line<'static>>,
     prefix: &str,
     pcolor: Color,
     text: &str,
@@ -7496,12 +7667,26 @@ fn push_block(
     bg: Option<Color>,
     dim_text: bool,
 ) {
-    // Largeur **en colonnes** : `👤` et `🖳` ne valent pas 1 caractère.
+    push_block_state(lines, prefix, pcolor, text, w, bg, dim_text, true, None);
+    lines.push(Line::from(""));
+}
+
+/// `push_block` sans la ligne vide finale, avec etat de fence reporte.
+/// Rend `(first, fence)` : permet de rendre un texte en plusieurs morceaux
+/// sans re-decouper le prefixe deja rendu.
+#[allow(clippy::too_many_arguments)]
+fn push_block_state(
+    lines: &mut Vec<Line<'static>>,
+    prefix: &str,
+    pcolor: Color,
+    text: &str,
+    w: usize,
+    bg: Option<Color>,
+    dim_text: bool,
+    mut first: bool,
+    mut fence: Option<String>,
+) -> (bool, Option<String>) {
     let indent = text_width(prefix);
-    let mut first = true;
-    // `None` = hors bloc ; `Some("")` = bloc de code générique ;
-    // `Some("diff")` = diff unifié, coloré ligne par ligne (+ / - / @@).
-    let mut fence: Option<String> = None;
     let fill = |n: usize| {
         let s = Style::default();
         Span::styled(
@@ -7608,7 +7793,7 @@ fn push_block(
         }
         lines.push(Line::from(spans));
     }
-    lines.push(Line::from(""));
+    (first, fence)
 }
 
 /// `[texte](url)` → `texte (url)` : lisible sans rendu riche.
@@ -8302,6 +8487,7 @@ fn draw_footer_legacy(f: &mut Frame, area: Rect, app: &mut App) {
 /// Invalide les vues indexées par position quand l'historique est remplacé.
 fn reset_message_views(app: &mut App) {
     app.chat_cache.clear();
+    app.card_cache.clear();
     app.chat_cache_len = usize::MAX;
     app.fingerprints.clear();
     app.card_by_msg.clear();
@@ -8337,12 +8523,125 @@ fn estimate_tokens(app: &App) -> usize {
     (sys + msgs) / 4 + app.tools_tokens
 }
 
-/// Taille maximale du texte live (stream/raisonnement) rendu par frame.
-/// Le buffer complet est conservé pour la persistance et le message final.
-/// On rend **tout** le stream autorisé (`STREAM_CAP`) : sinon, au-delà du
-/// plafond, le début de la réponse était remplacé à l'écran par « début du
-/// stream masqué », ce qui donnait l'impression que le chat s'effaçait.
-const LIVE_RENDER_BYTES: usize = STREAM_CAP;
+/// Nombre maximal de lignes gardees dans le cache de rendu live.
+/// Borne le cout du clone par frame et la taille du `Paragraph`.
+const STREAM_LIVE_LINES: usize = 512;
+
+/// Taille maximale de la queue (derniere ligne non terminee) rendue par frame.
+const STREAM_TAIL_MAX: usize = 8 * 1024;
+
+/// Empreinte FNV-1a des 64 premiers octets : detecte un remplacement du texte.
+fn fp_head(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes().iter().take(64) {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
+/// Cache de rendu incremental d'un texte qui ne fait que s'allonger.
+///
+/// Invariant : `lines` est le rendu de `text[..consumed]`, et `consumed` tombe
+/// toujours sur une frontiere de ligne (`\n`). `wrap_text` decoupe ligne par
+/// ligne, donc ce prefixe est independant du suffixe : on peut le reutiliser.
+#[derive(Default)]
+struct StreamCache {
+    consumed: usize,
+    head_fp: u64,
+    lines: Vec<Line<'static>>,
+    fence: Option<String>,
+    first: bool,
+    width: usize,
+    prefix: String,
+    dim_text: bool,
+    /// Faux entre deux tours : force un re-rendu au prochain stream (version).
+    active: bool,
+}
+
+/// Rend `text` en reutilisant le prefixe deja rendu dans `cache`.
+fn render_stream_cached(
+    cache: &mut StreamCache,
+    prefix: &str,
+    pcolor: Color,
+    text: &str,
+    w: usize,
+    dim_text: bool,
+) -> Vec<Line<'static>> {
+    let head = fp_head(text);
+    let stale = !cache.active
+        || cache.consumed > text.len()
+        || cache.width != w
+        || cache.dim_text != dim_text
+        || cache.prefix != prefix
+        || (cache.consumed > 0 && cache.head_fp != head);
+    if stale {
+        cache.lines.clear();
+        cache.consumed = 0;
+        cache.fence = None;
+        cache.first = true;
+        cache.width = w;
+        cache.dim_text = dim_text;
+        cache.prefix.clear();
+        cache.prefix.push_str(prefix);
+        cache.head_fp = head;
+        cache.active = true;
+    }
+    // Frontiere sure : dernier `\n` du texte non encore rendu.
+    let safe = match text[cache.consumed..].rfind('\n') {
+        Some(i) => cache.consumed + i + 1,
+        None => cache.consumed,
+    };
+    if safe > cache.consumed {
+        // Champs sortis avant l'emprunt mutable de `cache.lines`.
+        let first = cache.first;
+        let fence = cache.fence.take();
+        let from = cache.consumed;
+        // `safe` est *apres* le dernier `\n`. On retire ce `\n` final du
+        // morceau rendu : sinon `wrap_text` (qui fait `split('\n')`) ajoute une
+        // ligne vide parasite avant le segment en cours.
+        let (first, fence) = push_block_state(
+            &mut cache.lines,
+            prefix,
+            pcolor,
+            &text[from..safe - 1],
+            w,
+            None,
+            dim_text,
+            first,
+            fence,
+        );
+        cache.first = first;
+        cache.fence = fence;
+        cache.consumed = safe;
+        if cache.lines.len() > STREAM_LIVE_LINES {
+            let drop = cache.lines.len() - STREAM_LIVE_LINES;
+            cache.lines.drain(..drop);
+        }
+    }
+    let mut out = cache.lines.clone();
+    // Le dernier segment (apres le dernier `\n`) est instable : il grandit a
+    // chaque token. On le rend toujours, meme vide, pour egaler un rendu
+    // complet (un `\n` final produit une derniere ligne vide).
+    let tail = &text[cache.consumed..];
+    let tail = if tail.len() > STREAM_TAIL_MAX {
+        text_tail(tail, STREAM_TAIL_MAX)
+    } else {
+        tail
+    };
+    push_block_state(
+        &mut out,
+        prefix,
+        pcolor,
+        tail,
+        w,
+        None,
+        dim_text,
+        cache.first,
+        cache.fence.clone(),
+    );
+    out
+}
 
 /// Dernier segment UTF-8 de `s` ne dépassant pas `max` octets.
 fn text_tail(s: &str, max: usize) -> &str {
@@ -8497,6 +8796,8 @@ mod tests {
             stream_truncated: false,
             streaming_chars: 0,
             reasoning_text: String::new(),
+            stream_cache: StreamCache::default(),
+            reason_cache: StreamCache::default(),
             anim_phase: 0,
             scroll: 0,
             auto_scroll: false,
@@ -8538,6 +8839,7 @@ mod tests {
             block_ranges: vec![],
             chat_cache: std::collections::HashMap::new(),
             chat_cache_len: 0,
+            card_cache: std::collections::HashMap::new(),
             fingerprints: Vec::new(),
             mode: crate::fun::Mode::Chat,
             radio: crate::fun::radio::Radio::new(),
@@ -9416,5 +9718,486 @@ mod tests {
         );
         assert!(super::chat_label(Path::new("conversation_1700000000.jsonl")).starts_with('🕒'));
         assert!(super::chat_label(Path::new("conversation_abc.jsonl")).starts_with('📁'));
+    }
+
+    /// Texte de chaque ligne : la mise en forme (couleurs) ne doit pas masquer
+    /// une difference de decoupage.
+    fn line_texts(lines: &[Line]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    /// Rend un texte en une passe : reference du test differentiel.
+    fn render_one_shot(text: &str, prefix: &str, w: usize, dim: bool) -> Vec<Line<'static>> {
+        let mut out = Vec::new();
+        push_block_state(
+            &mut out,
+            prefix,
+            theme::accent(),
+            text,
+            w,
+            None,
+            dim,
+            true,
+            None,
+        );
+        out
+    }
+
+    /// Corpus 24.8 (verification) : le rendu incremental doit egaler, ligne
+    /// pour ligne, un rendu complet du meme buffer, pour toute croissance.
+    #[test]
+    fn incremental_stream_render_matches_one_shot() {
+        let prefix = " \u{1f5b3} ";
+        let w = 34;
+        let full = "# Titre\nligne avec **gras**, `code` et un [lien](https://x.y)\n\
+                    ```diff\n+ ajout\n- retrait\n```\nfin sans retour final";
+        let mut cache = StreamCache::default();
+        let mut text = String::new();
+        for ch in full.chars() {
+            text.push(ch);
+            let got = render_stream_cached(&mut cache, prefix, theme::accent(), &text, w, false);
+            let want = render_one_shot(&text, prefix, w, false);
+            assert_eq!(
+                line_texts(&got),
+                line_texts(&want),
+                "divergence a {} octets",
+                text.len()
+            );
+        }
+    }
+
+    /// Corpus 19.163/166 (cle versionnee) : entre deux tours, le cache doit
+    /// repartir de zero meme si les 64 premiers octets sont identiques.
+    #[test]
+    fn idle_resets_the_stream_cache_even_with_the_same_head() {
+        let prefix = " \u{1f5b3} ";
+        let w = 40;
+        let mut cache = StreamCache::default();
+        let shared = "IDENTIQUE\n".repeat(10); // 100 octets communs
+        let first = format!("{shared}premier tour A\n");
+        let _ = render_stream_cached(&mut cache, prefix, theme::accent(), &first, w, false);
+        assert_eq!(fp_head(&first), fp_head(&format!("{shared}autre")));
+
+        // Fin de tour : draw_chat marque le cache inactif.
+        cache.active = false;
+
+        let second = format!("{shared}second tour B different\n");
+        let got = render_stream_cached(&mut cache, prefix, theme::accent(), &second, w, false);
+        let want = render_one_shot(&second, prefix, w, false);
+        assert_eq!(
+            line_texts(&got),
+            line_texts(&want),
+            "le cache a reutilise le prefixe d'un tour precedent"
+        );
+    }
+
+    /// Corpus 19.164 / 24.7 (borne + fenetre) : au-dela de STREAM_LIVE_LINES,
+    /// la fenetre gardee doit etre exactement la queue d'un rendu complet.
+    #[test]
+    fn stream_window_keeps_the_same_tail_as_a_full_render() {
+        let prefix = " \u{1f5b3} ";
+        let w = 60;
+        let mut cache = StreamCache::default();
+        let mut text = String::new();
+        for i in 0..(STREAM_LIVE_LINES + 120) {
+            text.push_str(&format!("ligne {i}\n"));
+        }
+        let got = line_texts(&render_stream_cached(
+            &mut cache,
+            prefix,
+            theme::accent(),
+            &text,
+            w,
+            false,
+        ));
+        let want = line_texts(&render_one_shot(&text, prefix, w, false));
+        // +1 : le segment final (vide ici, le texte finit par `\n`).
+        assert!(got.len() <= STREAM_LIVE_LINES + 1);
+        assert_eq!(got.as_slice(), &want[want.len() - got.len()..]);
+    }
+
+    /// Mesure le coût de `draw` sur un historique long.
+    /// Lancer : `cargo test --release bench_draw_chat -- --nocapture`
+    #[test]
+    fn bench_draw_chat() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        use std::time::Instant;
+
+        let mut app = test_app();
+        // 250 messages d'environ 200 caractères, mélange user/assistant/tool.
+        for i in 0..250 {
+            let body = format!(
+                "Message {i}. {}",
+                "Le cache incrémental évite de re-rendre tout l'historique. ".repeat(3)
+            );
+            let m = match i % 3 {
+                0 => ChatMessage::user(body),
+                1 => ChatMessage::assistant(body, vec![]),
+                _ => ChatMessage::tool_result(format!("call_{i}"), body),
+            };
+            app.messages.push(m);
+        }
+
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        // Warmup : la premiere frame paie les caches a froid (corpus 24.8).
+        term.draw(|f| draw(f, &mut app)).unwrap();
+
+        // Passe A : historique figé. Après la 1re frame, tout doit venir du cache.
+        let mut a = Vec::new();
+        for _ in 0..20 {
+            let t = Instant::now();
+            term.draw(|f| draw(f, &mut app)).unwrap();
+            a.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let misses = app.chat_cache.len();
+
+        // Passe B : un message ajouté par frame (simule le stream).
+        let mut b = Vec::new();
+        for i in 0..20 {
+            app.messages.push(ChatMessage::user(format!("live {i}")));
+            let t = Instant::now();
+            term.draw(|f| draw(f, &mut app)).unwrap();
+            b.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let stat = |v: &[f64]| {
+            let mut s = v.to_vec();
+            s.sort_by(|x, y| x.partial_cmp(y).unwrap());
+            let n = s.len().max(1) as f64;
+            let mean = s.iter().sum::<f64>() / n;
+            let sd = (s.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n).sqrt();
+            (s[0], s[s.len() / 2], s[s.len() - 1], sd)
+        };
+        let (a0, am, a9, asd) = stat(&a);
+        let (b0, bm, b9, bsd) = stat(&b);
+        println!(
+            "BENCH fige  : min {a0:.1} | med {am:.1} | max {a9:.1} | sd {asd:.1} ms | entrees cache {misses}"
+        );
+        println!("BENCH stream: min {b0:.1} | med {bm:.1} | max {b9:.1} | sd {bsd:.1} ms");
+
+        // Passe C : le cas réel du log — streaming actif, texte live volumineux.
+        app.streaming = true;
+        app.streaming_text = "ligne de réponse en cours de génération\n".repeat(30_000);
+        app.reasoning_text = "réflexion interne\n".repeat(10_000);
+        // La 1re frame rend le buffer complet une fois (cout unique) : on la
+        // mesure a part, puis on mesure le regime etabli (cache chaud).
+        let t_first = Instant::now();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let first_ms = t_first.elapsed().as_secs_f64() * 1000.0;
+        let mut c = Vec::new();
+        for i in 0..20 {
+            app.streaming_text.push_str(&format!("token {i}\n"));
+            let t = Instant::now();
+            term.draw(|f| draw(f, &mut app)).unwrap();
+            c.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let (c0, cm, c9, csd) = stat(&c);
+        println!(
+            "BENCH live  : min {c0:.1} | med {cm:.1} | max {c9:.1} | sd {csd:.1} ms | 1re frame {first_ms:.1} ms | texte {} o",
+            app.streaming_text.len()
+        );
+        println!("BENCH msgs  : {}", app.messages.len());
+
+        // Garde-fou : le cache doit couvrir l'historique figé.
+        assert!(misses > 0, "cache vide : l'invalidation ne fonctionne pas");
+    }
+
+    /// Texte de l'ecran (toutes les cellules), pour les tests de rendu.
+    fn buffer_text(term: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {
+        let buf = term.backend().buffer();
+        let mut s = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                s.push_str(buf[(x, y)].symbol());
+            }
+            s.push('\n');
+        }
+        s
+    }
+
+    /// Virtualisation : seule la fenetre visible est rendue. En bas, le dernier
+    /// message et le bloc outil sont visibles ; en haut, le premier l'est.
+    #[test]
+    fn virtual_chat_renders_only_the_visible_window() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = test_app();
+        for i in 0..300 {
+            let body = format!("MARQUEUR{i:03} {}", "ligne de contenu repetee ".repeat(3));
+            app.messages.push(ChatMessage::user(body));
+        }
+        let tool_idx = app.messages.len();
+        app.messages.push(ChatMessage::tool_result(
+            "call_x".to_string(),
+            "SORTIE_OUTIL\nligne2\nligne3\nligne4\nligne5".to_string(),
+        ));
+
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+
+        // Bas (auto-scroll) : derniers messages + bloc outil visibles.
+        app.auto_scroll = true;
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let text = buffer_text(&term);
+        assert!(
+            text.contains("MARQUEUR299"),
+            "dernier message absent: {text}"
+        );
+        assert!(
+            !text.contains("MARQUEUR000"),
+            "le premier ne doit pas etre visible"
+        );
+        assert!(app.max_scroll > 0, "historique long: scroll attendu");
+        assert!(
+            app.block_ranges.iter().any(|(_, _, i)| *i == tool_idx),
+            "le bloc outil visible doit rester cliquable"
+        );
+
+        // Haut : premier message visible, dernier absent.
+        app.auto_scroll = false;
+        app.scroll = 0;
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let text = buffer_text(&term);
+        assert!(
+            text.contains("MARQUEUR000"),
+            "premier message absent: {text}"
+        );
+        assert!(
+            !text.contains("MARQUEUR299"),
+            "le dernier ne doit pas etre visible"
+        );
+    }
+
+    /// Mesure un `draw` realiste en streaming : historique long + gros buffer
+    /// live. Sert a isoler le cout du cache de stream dans draw_chat.
+    /// Lancer : `cargo test --release bench_stream_draw -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_stream_draw() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        use std::time::Instant;
+
+        let mut app = test_app();
+        for i in 0..300 {
+            app.messages.push(ChatMessage::user(format!(
+                "Message {i} {}",
+                "contenu de test repete. ".repeat(4)
+            )));
+        }
+        app.streaming = true;
+        app.streaming_text = "ligne de reponse en cours de generation\n".repeat(30_000);
+        app.reasoning_text = "reflexion interne\n".repeat(10_000);
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let mut v = Vec::new();
+        for i in 0..30 {
+            app.streaming_text.push_str(&format!("token {i}\n"));
+            let t = Instant::now();
+            term.draw(|f| draw(f, &mut app)).unwrap();
+            v.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "STREAMDRAW p50 {:.2} ms | max {:.2} ms | live {} o",
+            v[v.len() / 2],
+            v[v.len() - 1],
+            app.streaming_text.len()
+        );
+    }
+
+    /// Mesure la scalabilite de `draw` en fonction du nombre de cartes d'outils
+    /// (historique fige). Sert a prouver le cout de re-rendu des cartes.
+    /// Lancer : `cargo test --release bench_cards_scaling -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_cards_scaling() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        use std::time::Instant;
+
+        for n in [100usize, 500, 2_000] {
+            let mut app = test_app();
+            for i in 0..n {
+                app.messages.push(ChatMessage::tool_result(
+                    format!("c{i}"),
+                    format!("sortie {i}\n+ ligne ajoutee\n- ligne retiree"),
+                ));
+                let mut card = cards::ToolCard::new(
+                    format!("m{i}"),
+                    "Modifier",
+                    format!("src/fichier_{i}.rs"),
+                    risk::RiskLevel::Write,
+                );
+                card.status = risk::ToolCallStatus::Running;
+                card.preview = vec!["+ ajout".to_string(), "- retrait".to_string()];
+                app.card_by_msg.insert(i, card);
+            }
+            let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            term.draw(|f| draw(f, &mut app)).unwrap();
+            let mut v = Vec::new();
+            for _ in 0..15 {
+                let t = Instant::now();
+                term.draw(|f| draw(f, &mut app)).unwrap();
+                v.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!(
+                "CARDS n={n:>4}: p50 {:.2} ms | max {:.2} ms",
+                v[v.len() / 2],
+                v[v.len() - 1]
+            );
+        }
+    }
+
+    /// Mesure la scalabilite de `draw` en fonction du nombre de messages
+    /// (historique fige). Sert a prouver le cout O(historique) avant/apres la
+    /// virtualisation. Lancer :
+    /// `cargo test --release bench_history_scaling -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_history_scaling() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        use std::time::Instant;
+
+        for n in [200usize, 1_000, 3_000] {
+            let mut app = test_app();
+            for i in 0..n {
+                let body = format!(
+                    "Message {i}. {}",
+                    "contenu de test repete pour remplir la ligne. ".repeat(2)
+                );
+                app.messages.push(ChatMessage::user(body));
+            }
+            let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            // Warmup : rend et cache tout l'historique une fois.
+            term.draw(|f| draw(f, &mut app)).unwrap();
+            let mut v = Vec::new();
+            for _ in 0..15 {
+                let t = Instant::now();
+                term.draw(|f| draw(f, &mut app)).unwrap();
+                v.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!(
+                "HIST n={n:>4}: p50 {:.2} ms | max {:.2} ms | msgs={}",
+                v[v.len() / 2],
+                v[v.len() - 1],
+                app.messages.len()
+            );
+        }
+    }
+
+    /// Bench EQUITABLE avant/apres : croissance reelle du stream (0 -> ~1,29 Mo)
+    /// au fil des frames. Compare le rendu COMPLET a chaque frame (ancien) au
+    /// rendu incremental (nouveau), avec le meme historique et le meme widget.
+    /// Lancer : `cargo test --release fair_stream_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn fair_stream_bench() {
+        use ratatui::backend::TestBackend;
+        use ratatui::widgets::Paragraph;
+        use ratatui::Terminal;
+        use std::time::Instant;
+
+        let w = 120usize;
+        let dim = false;
+        let prefix = " \u{1f5b3} ";
+        let pcolor = theme::accent();
+
+        // Historique fixe, identique pour les deux chemins (200 messages).
+        let mut history: Vec<Line<'static>> = Vec::new();
+        for i in 0..200 {
+            let body = format!(
+                "Message {i}. {}",
+                "Le cache increment evite de re-rendre tout l'historique. ".repeat(2)
+            );
+            let role = match i % 3 {
+                0 => "user",
+                1 => "assistant",
+                _ => "tool",
+            };
+            push_message(&mut history, role, &body, w);
+        }
+
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut cache = StreamCache::default();
+        let mut text = String::new();
+
+        let total_lines = 30_000usize; // ~1,29 Mo a ~43 octets/ligne
+        let frames = 500usize;
+        let per_frame = total_lines / frames;
+
+        let mut old = Vec::with_capacity(frames);
+        let mut new = Vec::with_capacity(frames);
+
+        for f in 0..frames {
+            for k in 0..per_frame {
+                let idx = f * per_frame + k;
+                text.push_str(&format!("ligne {idx} de reponse en cours de generation\n"));
+            }
+
+            // Ancien comportement : re-rendu COMPLET du buffer a chaque frame.
+            let t = Instant::now();
+            term.draw(|fr| {
+                let mut lines = history.clone();
+                push_block_state(&mut lines, prefix, pcolor, &text, w, None, dim, true, None);
+                lines.push(Line::from(""));
+                let scroll = lines.len().saturating_sub(40) as u16;
+                fr.render_widget(Paragraph::new(lines).scroll((scroll, 0)), fr.area());
+            })
+            .unwrap();
+            old.push(t.elapsed().as_secs_f64() * 1000.0);
+
+            // Nouveau comportement : rendu incremental ancre sur le buffer complet.
+            let t = Instant::now();
+            term.draw(|fr| {
+                let mut lines = history.clone();
+                let r = render_stream_cached(&mut cache, prefix, pcolor, &text, w, dim);
+                lines.extend(r);
+                let scroll = lines.len().saturating_sub(40) as u16;
+                fr.render_widget(Paragraph::new(lines).scroll((scroll, 0)), fr.area());
+            })
+            .unwrap();
+            new.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let stat = |v: &[f64]| {
+            let mut s = v.to_vec();
+            s.sort_by(|x, y| x.partial_cmp(y).unwrap());
+            let total: f64 = s.iter().sum();
+            let pct = |p: f64| s[((s.len() as f64 * p) as usize).min(s.len() - 1)];
+            (total, s[0], pct(0.50), pct(0.99), s[s.len() - 1])
+        };
+        let (ot, of, o50, o99, om) = stat(&old);
+        let (nt, nf, n50, n99, nm) = stat(&new);
+        println!(
+            "FAIR old : total {ot:.0} ms | 1re {of:.2} | p50 {o50:.2} | p99 {o99:.2} | max {om:.2}"
+        );
+        println!(
+            "FAIR new : total {nt:.0} ms | 1re {nf:.2} | p50 {n50:.2} | p99 {n99:.2} | max {nm:.2}"
+        );
+        println!(
+            "FAIR gain: total x{:.1} | p50 x{:.1} | p99 x{:.1} | {} lignes, {} o",
+            ot / nt.max(0.001),
+            o50 / n50.max(0.001),
+            o99 / n99.max(0.001),
+            text.lines().count(),
+            text.len()
+        );
+        assert!(
+            nt < ot,
+            "le rendu incremental doit couter moins que le complet"
+        );
     }
 }

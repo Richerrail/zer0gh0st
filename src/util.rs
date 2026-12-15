@@ -106,6 +106,90 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
+/// Cosinus entre un vecteur `f32` et un vecteur sérialisé en little-endian
+/// (format des BLOB d'embeddings). **Fusionne décodage et produit scalaire** :
+/// aucun `Vec<f32>` intermédiaire par ligne (moins d'allocations et de trafic
+/// mémoire). Corpus §16/§24.5.
+///
+/// x86_64 little-endian : AVX2 directement sur les octets (`loadu` non aligné).
+/// Ailleurs : repli scalaire sans allocation.
+pub fn cosine_le_bytes(a: &[f32], blob: &[u8]) -> f32 {
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: dispatch runtime vérifie avx2+fma.
+            return unsafe { cosine_le_bytes_avx2(a, blob) };
+        }
+    }
+    cosine_le_bytes_scalar(a, blob)
+}
+
+fn cosine_le_bytes_scalar(a: &[f32], blob: &[u8]) -> f32 {
+    let n = a.len().min(blob.len() / 4);
+    let mut dot = 0.0f32;
+    let mut na = 0.0f32;
+    let mut nb = 0.0f32;
+    for i in 0..n {
+        let x = a[i];
+        let y = f32::from_le_bytes([
+            blob[i * 4],
+            blob[i * 4 + 1],
+            blob[i * 4 + 2],
+            blob[i * 4 + 3],
+        ]);
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    if na == 0.0 || nb == 0.0 {
+        0.0
+    } else {
+        dot / (na.sqrt() * nb.sqrt())
+    }
+}
+
+/// AVX2 sur octets bruts. `_mm256_loadu_ps` lit des adresses **non alignées** :
+/// un BLOB (`Vec<u8>`) n'a pas besoin d'être aligné sur 4 octets.
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn cosine_le_bytes_avx2(a: &[f32], blob: &[u8]) -> f32 {
+    use core::arch::x86_64::*;
+    let n = a.len().min(blob.len() / 4);
+    let mut dot = _mm256_setzero_ps();
+    let mut na = _mm256_setzero_ps();
+    let mut nb = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let x = _mm256_loadu_ps(a.as_ptr().add(i));
+        let y = _mm256_loadu_ps(blob.as_ptr().add(i * 4) as *const f32);
+        dot = _mm256_fmadd_ps(x, y, dot);
+        na = _mm256_fmadd_ps(x, x, na);
+        nb = _mm256_fmadd_ps(y, y, nb);
+        i += 8;
+    }
+    let mut d = hsum256(dot);
+    let mut aa = hsum256(na);
+    let mut bb = hsum256(nb);
+    while i < n {
+        let x = *a.get_unchecked(i);
+        let y = f32::from_le_bytes([
+            *blob.get_unchecked(i * 4),
+            *blob.get_unchecked(i * 4 + 1),
+            *blob.get_unchecked(i * 4 + 2),
+            *blob.get_unchecked(i * 4 + 3),
+        ]);
+        d += x * y;
+        aa += x * x;
+        bb += y * y;
+        i += 1;
+    }
+    if aa == 0.0 || bb == 0.0 {
+        0.0
+    } else {
+        d / (aa.sqrt() * bb.sqrt())
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[inline]
 unsafe fn hsum256(v: core::arch::x86_64::__m256) -> f32 {
@@ -288,6 +372,28 @@ mod tests {
         let b = [1.0f32, 2.0];
         let expected = cosine(&a[..2], &b);
         assert!((cosine(&a, &b) - expected).abs() < 1e-6);
+    }
+
+    /// Corpus 24.8 : le cosinus fusionné (octets) doit egaler le decodage +
+    /// cosinus, y compris sur un BLOB non aligné.
+    #[test]
+    fn cosine_le_bytes_matches_decode() {
+        let n = 1_001usize;
+        let a: Vec<f32> = (0..n).map(|i| ((i * 7) % 101) as f32 / 101.0).collect();
+        let b: Vec<f32> = (0..n).map(|i| ((i * 13) % 97) as f32 / 97.0).collect();
+        let mut blob = Vec::with_capacity(b.len() * 4);
+        for x in &b {
+            blob.extend_from_slice(&x.to_le_bytes());
+        }
+        let decoded = cosine(&a, &b);
+        let fused = cosine_le_bytes(&a, &blob);
+        assert!((decoded - fused).abs() < 1e-5, "{decoded} vs {fused}");
+
+        // Decalage d'un octet : adresse non alignee sur f32.
+        let mut shifted = vec![0u8];
+        shifted.extend_from_slice(&blob);
+        let fused2 = cosine_le_bytes(&a, &shifted[1..]);
+        assert!((decoded - fused2).abs() < 1e-5, "{decoded} vs {fused2}");
     }
 
     fn cosine_scalar(a: &[f32], b: &[f32]) -> f32 {
