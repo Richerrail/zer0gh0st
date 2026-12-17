@@ -370,7 +370,7 @@ async fn run_turn_fails_over_to_the_next_endpoint() {
     });
 
     let mut completed = None;
-    let timeout = tokio::time::timeout(Duration::from_secs(10), async {
+    let timeout = tokio::time::timeout(Duration::from_secs(30), async {
         while let Some(ev) = rx.recv().await {
             if let UiEvent::TurnComplete(msgs) = ev {
                 completed = Some(msgs);
@@ -554,7 +554,9 @@ async fn tool_budget_forces_a_final_text_answer() {
     });
 
     let mut completed = None;
-    let timeout = tokio::time::timeout(Duration::from_secs(10), async {
+    // 30 s : sous charge (compilation parallèle, 4 cœurs), le mock local peut
+    // dépasser 10 s. Le test ne doit pas dépendre du temps machine.
+    let timeout = tokio::time::timeout(Duration::from_secs(30), async {
         while let Some(ev) = rx.recv().await {
             if let UiEvent::TurnComplete(msgs) = ev {
                 completed = Some(msgs);

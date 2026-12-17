@@ -627,3 +627,11 @@ Tests, push et pull request (gh) — même pipeline que `/zer0push`
 | `--allow-main <ALLOW_MAIN>` | Autoriser le push direct sur main/master (déconseillé) |
 | `--dry-run <DRY_RUN>` | Afficher le plan sans rien exécuter |
 
+### `zer0 librarian`
+
+Book of Secret Knowledge : stats, recherche, cache (spec §16.6)
+
+| Option | Description |
+|---|---|
+| ` <ARGS>` | `stats` (défaut), `search <requête>`, `cache [stats|list|clear|forget <q>]` |
+

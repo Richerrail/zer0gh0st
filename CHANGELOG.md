@@ -1,3 +1,15 @@
+## v0.9.94 — Cache librarian, routeur auto, embedding rétabli (2026-12-17)
+
+- **test(tui)** : validation du cache librarian de bout en bout.
+  `search docker scope=world` écrit 1 entrée (`hits=0`). Le 2e appel passe en
+  `[scope=world_cache]` et incrémente `hits=1`. Chaîne `lookup` → `bump` confirmée.
+- **test(tui)** : validation du routeur auto. `search nmap` sans scope est classé
+  `[scope=both]` : 5 chunks locaux + sous-agent librarian (Nmap, RustScan).
+- **fix(embedding)** : le serveur d'embedding local est de nouveau joignable.
+  La recherche hybride ne retombe plus en FTS seul. Scores remontés (0.778 / 0.665 / 0.641).
+- **chore** : suppression du dernier fichier `*.zer0.bak*` résiduel.
+- **tests** : 583 verts, 0 rouge, 22 ignorés. Build release : 0 erreur, 0 avertissement.
+
 ## v0.9.93 — Merge `friend/main` + correction du test `top_k` (2026-12-13)
 
 - **merge** : intégration de `friend/main` (`2c556c2`) — 7 fichiers, +1771/−195.

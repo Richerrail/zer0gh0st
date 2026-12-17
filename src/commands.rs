@@ -1348,6 +1348,78 @@ pub fn kb_log(n: usize) -> Vec<String> {
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// Librarian (Book of Secret Knowledge) — spec §16.6
+// ---------------------------------------------------------------------------
+
+/// `/librarian [stats|search <q>|cache [stats|list|clear|forget <q>]]`.
+///
+/// Le sous-agent n'est jamais appelé ici : ces commandes ne lisent que
+/// `librarian.db` (stats, recherche directe) et le cache de synthèses
+/// dans `knowledge.db`.
+pub fn librarian(args: &[&str]) -> Result<Vec<String>> {
+    use crate::knowledge::librarian as lib;
+    match args.first().copied() {
+        None | Some("stats") => {
+            let mut out: Vec<String> = lib::stats()?.lines().map(str::to_string).collect();
+            out.push(lib::cache::stats()?);
+            Ok(out)
+        }
+        Some("search") => {
+            let q = args.get(1..).map(|s| s.join(" ")).unwrap_or_default();
+            if q.trim().is_empty() {
+                return Err(anyhow!("usage: librarian search <requête>"));
+            }
+            let entries = lib::search(&q, 5)?;
+            let meta = lib::meta()?;
+            if entries.is_empty() {
+                return Ok(vec![format!(
+                    "Aucune entrée pertinente dans la Book pour `{q}`.\n{}",
+                    meta.honesty_line()
+                )]);
+            }
+            Ok(lib::format_entries(&entries, &meta)
+                .lines()
+                .map(str::to_string)
+                .collect())
+        }
+        Some("cache") => match args.get(1).copied() {
+            None | Some("stats") => Ok(vec![lib::cache::stats()?]),
+            Some("list") => {
+                let rows = lib::cache::list()?;
+                if rows.is_empty() {
+                    return Ok(vec!["Cache librarian : vide.".to_string()]);
+                }
+                let mut out = vec![format!("Cache librarian : {} entrée(s)", rows.len())];
+                out.extend(rows);
+                Ok(out)
+            }
+            Some("clear") => {
+                let n = lib::cache::clear()?;
+                Ok(vec![format!(
+                    "Cache librarian vidé : {n} entrée(s) supprimée(s)."
+                )])
+            }
+            Some("forget") => {
+                let q = args.get(2..).map(|s| s.join(" ")).unwrap_or_default();
+                if q.trim().is_empty() {
+                    return Err(anyhow!("usage: librarian cache forget <requête>"));
+                }
+                let n = lib::cache::forget(&q)?;
+                Ok(vec![format!(
+                    "Cache librarian : {n} entrée(s) supprimée(s) pour `{q}`."
+                )])
+            }
+            Some(other) => Err(anyhow!(
+                "usage: librarian cache [stats|list|clear|forget <requête>] (reçu `{other}`)"
+            )),
+        },
+        Some(other) => Err(anyhow!(
+            "usage: librarian [stats|search <requête>|cache ...] (reçu `{other}`)"
+        )),
+    }
+}
+
 // Mémoire persistante
 
 /// Liste les entrées (les plus récentes d'abord) + l'état de l'embedder.
