@@ -120,9 +120,7 @@ async fn world(query: &str) -> SearchResult {
     let out = crate::agent::librarian::run(query).await;
     let empty = out.contains("aucune entrée pertinente");
     if !empty {
-        let imported = librarian::meta()
-            .map(|m| m.imported_at)
-            .unwrap_or_default();
+        let imported = librarian::meta().map(|m| m.imported_at).unwrap_or_default();
         let _ = librarian::cache::store(query, &out, &[], &imported);
     }
     SearchResult::new(out, "world", empty)

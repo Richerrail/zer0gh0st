@@ -4039,8 +4039,10 @@ mod tests {
             )
             .unwrap();
         let qv: Vec<f32> = blob
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
             .collect();
         let limit = 10usize;
 
@@ -4072,9 +4074,19 @@ mod tests {
         println!("--- bench_vector_cache_real ---");
         println!("base        : {}", path.display());
         println!("embedder    : {embedder}");
-        println!("vecteurs    : {n}  (dim {} f32, {} octets)", qv.len(), blob.len());
-        println!("total octets: {bytes} ({:.2} Mio)", bytes as f64 / 1048576.0);
-        println!("limite cache: {:.2} Mio", vector_cache_limit_bytes() as f64 / 1048576.0);
+        println!(
+            "vecteurs    : {n}  (dim {} f32, {} octets)",
+            qv.len(),
+            blob.len()
+        );
+        println!(
+            "total octets: {bytes} ({:.2} Mio)",
+            bytes as f64 / 1048576.0
+        );
+        println!(
+            "limite cache: {:.2} Mio",
+            vector_cache_limit_bytes() as f64 / 1048576.0
+        );
         println!("froid       : {cold_ms:.2} ms");
         println!("chaud       : {hot_ms:.2} ms  (moyenne sur {reps})");
         println!("scan direct : {scan_ms:.2} ms");

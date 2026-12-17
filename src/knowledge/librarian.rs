@@ -216,9 +216,7 @@ pub fn meta() -> Result<ImportMeta> {
 pub fn meta_on(c: &Connection) -> Result<ImportMeta> {
     let mut m = ImportMeta::default();
     let mut stmt = c.prepare("SELECT key, value FROM meta")?;
-    let rows = stmt.query_map([], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    })?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
     for row in rows.flatten() {
         match row.0.as_str() {
             "source" => m.source = row.1,
@@ -243,11 +241,9 @@ pub fn count() -> Result<u64> {
 pub fn stats() -> Result<String> {
     let c = open()?;
     let n: i64 = c.query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0))?;
-    let cats: i64 = c.query_row(
-        "SELECT COUNT(DISTINCT category) FROM entries",
-        [],
-        |r| r.get(0),
-    )?;
+    let cats: i64 = c.query_row("SELECT COUNT(DISTINCT category) FROM entries", [], |r| {
+        r.get(0)
+    })?;
     let m = meta_on(&c)?;
     let mut s = String::new();
     s.push_str(&format!("librarian.db : {n} entrées, {cats} catégories\n"));
@@ -259,7 +255,11 @@ pub fn stats() -> Result<String> {
 /// Formate des entrées pour l'outil `librarian_search` (consommé par le
 /// sous-agent, pas par MAIN).
 pub fn format_entries(entries: &[Entry], meta: &ImportMeta) -> String {
-    let mut s = format!("Book : {} résultat(s)\n{}\n", entries.len(), meta.honesty_line());
+    let mut s = format!(
+        "Book : {} résultat(s)\n{}\n",
+        entries.len(),
+        meta.honesty_line()
+    );
     for e in entries {
         s.push_str(&format!(
             "\n[{}] {}  ({})\n  {}\n  {}\n",
@@ -267,7 +267,11 @@ pub fn format_entries(entries: &[Entry], meta: &ImportMeta) -> String {
             e.title,
             e.category,
             e.url,
-            e.description.replace('\n', " ").chars().take(300).collect::<String>()
+            e.description
+                .replace('\n', " ")
+                .chars()
+                .take(300)
+                .collect::<String>()
         ));
     }
     s
@@ -500,7 +504,10 @@ mod tests {
 
     #[test]
     fn fts_query_quotes_each_term() {
-        assert_eq!(fts_query("tmux cheatsheet", " AND "), "\"tmux\" AND \"cheatsheet\"");
+        assert_eq!(
+            fts_query("tmux cheatsheet", " AND "),
+            "\"tmux\" AND \"cheatsheet\""
+        );
     }
 
     #[test]
@@ -526,8 +533,11 @@ mod tests {
     #[test]
     fn meta_reads_keys() {
         let c = mem_db();
-        c.execute("INSERT INTO meta VALUES('imported_at','2026-12-17T00:00:00Z')", [])
-            .unwrap();
+        c.execute(
+            "INSERT INTO meta VALUES('imported_at','2026-12-17T00:00:00Z')",
+            [],
+        )
+        .unwrap();
         c.execute("INSERT INTO meta VALUES('entries_count','900')", [])
             .unwrap();
         let m = meta_on(&c).unwrap();

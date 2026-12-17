@@ -28,7 +28,11 @@ pub async fn run(args: &str) -> String {
     if task.is_empty() {
         return "Erreur: `task` manquant".into();
     }
-    let raw_role = v.get("role").and_then(|x| x.as_str()).map(str::trim).unwrap_or("");
+    let raw_role = v
+        .get("role")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .unwrap_or("");
 
     // Le sous-agent `librarian` a son propre chemin : un seul outil
     // (`librarian_search`), 3 appels max, sortie plafonnée, modèle résolu
