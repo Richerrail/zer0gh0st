@@ -170,6 +170,17 @@ pub const TREE: &[Node] = &[
             n("apis", "/apis "),
         ],
     ),
+    g(
+        "librarian",
+        &[
+            n("stats", "/librarian stats"),
+            n("search", "/librarian search "),
+            n("cache stats", "/librarian cache stats"),
+            n("cache list", "/librarian cache list"),
+            n("cache clear", "/librarian cache clear"),
+            n("cache forget", "/librarian cache forget "),
+        ],
+    ),
     g("project", &[n("status", "/project"), n("set", "/project ")]),
     g(
         "git",

@@ -1523,6 +1523,7 @@ fn handle_command(app: &mut App, text: &str, ui_tx: &UnboundedSender<UiEvent>) {
         "/jev" => cmd_jev(app, &args, ui_tx),
         "/0box" => cmd_0box(app, &args, ui_tx),
         "/kb" => handle_kb(app, &args, ui_tx),
+        "/librarian" => handle_librarian(app, &args),
         "/apis" => handle_apis(app, &args),
         "/radio" => {
             if let Some(t) = &app.term {
@@ -2076,6 +2077,7 @@ fn handle_command(app: &mut App, text: &str, ui_tx: &UnboundedSender<UiEvent>) {
              /pdf info|text|merge|split  outils PDF locaux\n\
              /jev <fichier>              score qualité code 0-3 (rôle review)\n\
              /kb [stats|search|ingest|auto|rebuild] base de connaissance (+ injection auto)\n\
+             /librarian [stats|search <q>|cache …] Book of Secret Knowledge (900 fiches, MIT)\n\
              /apis [besoin]              catalogue d'APIs publiques (community, daté)\n\
              /radio [dossier|fichier|url] panneau audio à droite (Tab pour focus, s stop)\n\
              /bintime                    panneau horloge binaire (à droite)\n\
@@ -4258,6 +4260,16 @@ fn handle_apis(app: &mut App, args: &[&str]) {
         Err(e) => app.messages.push(ChatMessage::notice(format!("{e}"))),
     }
 }
+/// `/librarian [stats|search <q>|cache [stats|list|clear|forget <q>]]`.
+fn handle_librarian(app: &mut App, args: &[&str]) {
+    match crate::commands::librarian(args) {
+        Ok(lines) => app.messages.push(ChatMessage::notice(lines.join("\n"))),
+        Err(e) => app
+            .messages
+            .push(ChatMessage::notice(format!("Erreur: {e}"))),
+    }
+}
+
 fn handle_kb(app: &mut App, args: &[&str], ui_tx: &UnboundedSender<UiEvent>) {
     match args.first().copied() {
         None | Some("stats") => match crate::commands::kb_stats() {
@@ -7599,7 +7611,7 @@ pub(crate) fn summarize_tool_call(name: &str, args: &str) -> String {
                 first
             }
         }
-        "web_search" | "knowledge_search" => one(&get("query")),
+        "web_search" | "knowledge_search" | "search" => one(&get("query")),
         _ => {
             if let Some(o) = v.as_object() {
                 for k in o.keys() {

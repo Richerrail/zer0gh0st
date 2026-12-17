@@ -12,7 +12,7 @@ pub fn spec() -> ToolSpec {
             "type": "object",
             "properties": {
                 "task": { "type": "string", "description": "Precise, self-contained instruction." },
-                "role": { "type": "string", "description": "Optional role for routing (code, review, reasoning… default: reasoning)." }
+                "role": { "type": "string", "description": "Optional role for routing (code, review, reasoning… default: reasoning). Use \"librarian\" to query the curated links base (the-book-of-secret-knowledge) for CLI tools, cheatsheets, pentest/sysadmin resources." }
             },
             "required": ["task"]
         }),
@@ -28,12 +28,24 @@ pub async fn run(args: &str) -> String {
     if task.is_empty() {
         return "Erreur: `task` manquant".into();
     }
-    let role = v
+    let raw_role = v
         .get("role")
         .and_then(|x| x.as_str())
         .map(str::trim)
-        .filter(|r| crate::route::KNOWN_ROLES.contains(r))
-        .unwrap_or("reasoning");
+        .unwrap_or("");
+
+    // Le sous-agent `librarian` a son propre chemin : un seul outil
+    // (`librarian_search`), 3 appels max, sortie plafonnée, modèle résolu
+    // hors du toggle `/role on|off`. Il n'est pas un rôle de routage MAIN.
+    if raw_role.eq_ignore_ascii_case("librarian") {
+        return crate::agent::librarian::run(task).await;
+    }
+
+    let role = if crate::route::KNOWN_ROLES.contains(&raw_role) {
+        raw_role
+    } else {
+        "reasoning"
+    };
 
     let Some(rt) = super::runtime() else {
         return "Erreur delegate : contexte d'exécution absent (agent non initialisé).".into();

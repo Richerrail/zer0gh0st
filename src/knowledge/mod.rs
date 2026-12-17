@@ -5,6 +5,9 @@
 //! FTS5 (full-text) + cosinus sur des embeddings stockés en BLOB — si un embedder est
 //! configuré (sinon FTS5 seul, et on le dit).
 
+pub mod librarian;
+pub mod router;
+
 use anyhow::{anyhow, Result};
 use futures_util::StreamExt;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
@@ -3996,6 +3999,109 @@ mod tests {
         for (x, y) in expected.iter().zip(&got) {
             assert_eq!(x.0, y.0, "ids top-k différents");
             assert!((x.1 - y.1).abs() < 1e-4, "scores différents");
+        }
+    }
+
+    /// Banc sur la VRAIE base utilisateur (lecture seule, ignore par defaut).
+    /// cargo test --release bench_vector_cache_real -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_vector_cache_real() {
+        let path = db_path();
+        if !path.exists() {
+            eprintln!("base absente : {}", path.display());
+            return;
+        }
+        let c = open().expect("ouverture base");
+        let embedder: String = match c.query_row(
+            "SELECT embedder FROM embeddings GROUP BY embedder ORDER BY COUNT(*) DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        ) {
+            Ok(e) => e,
+            Err(_) => {
+                eprintln!("aucun embedding dans la base");
+                return;
+            }
+        };
+        let n: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM embeddings WHERE embedder = ?1",
+                params![embedder],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let blob: Vec<u8> = c
+            .query_row(
+                "SELECT vector FROM embeddings WHERE embedder = ?1 LIMIT 1",
+                params![embedder],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let qv: Vec<f32> = blob
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        let limit = 10usize;
+
+        // Froid : cache vide, inclut le chargement des vecteurs.
+        {
+            let cache = VECTOR_CACHE.get_or_init(|| Mutex::new(None));
+            let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+            *g = None;
+        }
+        let t0 = std::time::Instant::now();
+        let cold = top_k_cached(&c, &path, &embedder, &qv, limit).unwrap();
+        let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Chaud : cache deja peuple.
+        let reps = 20;
+        let t1 = std::time::Instant::now();
+        let mut hot = Vec::new();
+        for _ in 0..reps {
+            hot = top_k_cached(&c, &path, &embedder, &qv, limit).unwrap();
+        }
+        let hot_ms = t1.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+
+        // Reference : scan par paquets, sans cache.
+        let t2 = std::time::Instant::now();
+        let scan = top_k_by_cosine(&c, &embedder, &qv, limit).unwrap();
+        let scan_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+        let bytes = n as u64 * blob.len() as u64;
+        println!("--- bench_vector_cache_real ---");
+        println!("base        : {}", path.display());
+        println!("embedder    : {embedder}");
+        println!(
+            "vecteurs    : {n}  (dim {} f32, {} octets)",
+            qv.len(),
+            blob.len()
+        );
+        println!(
+            "total octets: {bytes} ({:.2} Mio)",
+            bytes as f64 / 1048576.0
+        );
+        println!(
+            "limite cache: {:.2} Mio",
+            vector_cache_limit_bytes() as f64 / 1048576.0
+        );
+        println!("froid       : {cold_ms:.2} ms");
+        println!("chaud       : {hot_ms:.2} ms  (moyenne sur {reps})");
+        println!("scan direct : {scan_ms:.2} ms");
+        if hot_ms > 0.0 {
+            println!("gain chaud  : x{:.1}", scan_ms / hot_ms);
+        }
+        println!("top-5 cache : {:?}", &cold[..cold.len().min(5)]);
+
+        assert_eq!(cold.len(), scan.len(), "taille top-k differente");
+        for (a, b) in cold.iter().zip(&scan) {
+            assert_eq!(a.0, b.0, "id top-k different (cache vs scan)");
+            assert!((a.1 - b.1).abs() < 1e-4, "score different (cache vs scan)");
+        }
+        for (a, b) in hot.iter().zip(&cold) {
+            assert_eq!(a.0, b.0, "id top-k different (chaud vs froid)");
         }
     }
 }

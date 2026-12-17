@@ -6,11 +6,13 @@ pub mod email;
 pub mod knowledge_add;
 pub mod knowledge_delete;
 pub mod knowledge_search;
+pub mod librarian_search;
 pub mod memory_delete;
 pub mod memory_save;
 pub mod memory_search;
 pub mod memory_update;
 pub mod read_image;
+pub mod search;
 pub mod task_add;
 pub mod task_delete;
 pub mod task_list;
@@ -100,6 +102,7 @@ pub fn all() -> Vec<ToolSpec> {
         knowledge_add::spec(),
         knowledge_delete::spec(),
         knowledge_search::spec(),
+        search::spec(),
         task_add::spec(),
         task_delete::spec(),
         task_list::spec(),
@@ -107,6 +110,14 @@ pub fn all() -> Vec<ToolSpec> {
         web_read::spec(),
         web_search::spec(),
     ]
+}
+
+/// Outils réservés au sous-agent `librarian` (contexte isolé).
+///
+/// Volontairement ABSENTS de `all()` : MAIN ne peut pas appeler
+/// `librarian_search` directement. Seul `delegate(role="librarian")` les monte.
+pub fn librarian_tools() -> Vec<ToolSpec> {
+    vec![librarian_search::spec()]
 }
 
 /// Variante à effacement de type de `execute`.
@@ -147,6 +158,8 @@ async fn dispatch(name: &str, args: &str) -> String {
         "knowledge_add" => knowledge_add::run(args).await,
         "knowledge_delete" => knowledge_delete::run(args),
         "knowledge_search" => knowledge_search::run(args).await,
+        "search" => search::run(args).await,
+        "librarian_search" => librarian_search::run(args).await,
         "task_add" => task_add::run(args),
         "task_delete" => task_delete::run(args),
         "task_list" => task_list::run(args),

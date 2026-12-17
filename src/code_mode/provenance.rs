@@ -16,7 +16,7 @@ use crate::code_mode::{CapabilityId, Provenance};
 pub fn output_provenance(tool_name: &str) -> Provenance {
     match tool_name {
         // Lectures locales → Capability(fs.read).
-        "read_image" | "knowledge_search" | "memory_search" | "task_list" => {
+        "read_image" | "knowledge_search" | "search" | "memory_search" | "task_list" => {
             Provenance::Capability(CapabilityId::FsRead)
         }
         // Réseau (lecture) → Capability(http.get).

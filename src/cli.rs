@@ -275,6 +275,11 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Book of Secret Knowledge : stats, recherche, cache (spec §16.6).
+    Librarian {
+        /// `stats` (défaut), `search <requête>`, `cache [stats|list|clear|forget <q>]`.
+        args: Vec<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -813,6 +818,13 @@ async fn run_command(cmd: Command) -> Result<()> {
         Command::Embeddings { action } => embeddings_cmd(action),
         Command::Task { action } => task_cmd(action),
         Command::Search { query, max } => search_cmd(query, max).await,
+        Command::Librarian { args } => {
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            for line in commands::librarian(&refs)? {
+                println!("{line}");
+            }
+            Ok(())
+        }
         Command::Whoami { action } => whoami_cmd(action),
         Command::Update { check, force } => {
             println!("{}", update::run(check, force).await?);
@@ -1269,6 +1281,7 @@ fn cmd_needs_keys(cmd: &Command) -> bool {
             | Command::Memory { .. }
             | Command::Embeddings { .. }
             | Command::Project { .. }
+            | Command::Librarian { .. }
     )
 }
 

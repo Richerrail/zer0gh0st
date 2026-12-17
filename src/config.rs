@@ -113,6 +113,22 @@ pub struct GlobalConfig {
     /// La variable d'environnement `ZER0_GW_ADMIN_TOKEN` est prioritaire.
     #[serde(default)]
     pub gw_admin_token: Option<String>,
+    /// Modèle dédié au sous-agent `librarian` (section `[librarian]`).
+    ///
+    /// Résolu **indépendamment** du toggle `/role on|off` : le librarian a sa
+    /// propre résolution de modèle. Priorité : cette section, puis la config du
+    /// rôle `utility`, puis le modèle par défaut de MAIN.
+    #[serde(default)]
+    pub librarian: Option<LibrarianConfig>,
+}
+
+/// Section `[librarian]` : modèle du sous-agent librarian.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LibrarianConfig {
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 /// Version courante du format de configuration.
@@ -157,6 +173,7 @@ impl Default for GlobalConfig {
             setup_done: false,
             setup_step: 0,
             gw_admin_token: None,
+            librarian: None,
         }
     }
 }
