@@ -17,10 +17,11 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-          # macOS : les deux archis compilées depuis le runner ARM (SDK universel).
-          - os: macos-latest
+          # macOS : runners self-hosted (pas de runner GitHub macOS disponible).
+          # Labels attendus sur le runner : self-hosted, macOS, arm64 / x64.
+          - os: [self-hosted, macOS, arm64]
             target: aarch64-apple-darwin
-          - os: macos-latest
+          - os: [self-hosted, macOS, x64]
             target: x86_64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -38,7 +39,7 @@ jobs:
         run: cargo build --release --target ${{ matrix.target }} --features gateway
 
       - name: Package (Unix)
-        if: matrix.os != 'windows-latest'
+        if: matrix.target != 'x86_64-pc-windows-msvc'
         shell: bash
         run: |
           cd target/${{ matrix.target }}/release
@@ -52,7 +53,7 @@ jobs:
             "zer0-gw-${{ matrix.target }}" > "SHA256SUMS.${{ matrix.target }}"
 
       - name: Package (Windows → .zip)
-        if: matrix.os == 'windows-latest'
+        if: matrix.target == 'x86_64-pc-windows-msvc'
         shell: pwsh
         run: |
           Compress-Archive -Path "target/${{ matrix.target }}/release/zer0.exe", `
