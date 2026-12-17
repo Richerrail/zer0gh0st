@@ -17,11 +17,10 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-          # macOS : runners self-hosted (pas de runner GitHub macOS disponible).
-          # Labels attendus sur le runner : self-hosted, macOS, arm64 / x64.
-          - os: [self-hosted, macOS, arm64]
+          # macOS : runners hébergés GitHub (macos-latest = arm64).
+          - os: macos-latest
             target: aarch64-apple-darwin
-          - os: [self-hosted, macOS, x64]
+          - os: macos-latest
             target: x86_64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
