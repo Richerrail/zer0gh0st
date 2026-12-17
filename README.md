@@ -230,6 +230,37 @@ Détail complet du modèle de menace : [`SAFETY.md`](./SAFETY.md).
 | **Mods** | `mods/` : programmes externes. Fourni : `zer0do` (`/0do`) — appareils du réseau (Roku ECP) : `scan`, `status`, `apps`, `launch`, `search`, `key`, `power on` (Wake-on-LAN) ; actions sous **allowlist** |
 | **Divers** | `/vault`, `/pdf`, personas `/whoami`, recherche `/search` |
 
+### Librarian
+
+![Librarian](librarian.png)
+
+Le librarian est un sous-agent isolé qui interroge la base **Book of Secret
+Knowledge** (903 entrées : CLI, cheatsheets, pentest, sysadmin).
+
+- **Base** : `~/.local/share/zer0gh0st/librarian.db` (SQLite + FTS5).
+- **Import** : `scripts/kb-import-librarian.sh [chemin-du-clone]`. Le script
+  parse le HTML du README amont. Il écrit aussi `librarian_import.json`
+  (date d'import, nombre d'entrées).
+- **Appel** : `delegate` avec `role: "librarian"`.
+- **Contraintes** : 1 seul outil (`librarian_search`), 3 appels maximum,
+  sortie plafonnée à 4 000 caractères.
+- **Honnêteté** : chaque réponse porte la ligne « Source : Book of Secret
+  Knowledge, import du <date> — liens non vérifiés en temps réel. »
+- **Routage** : `search` avec `scope=world` interroge `librarian.db`.
+  `knowledge_search` n'ouvre jamais cette base.
+
+Commandes :
+
+| Commande | Description |
+|---|---|
+| `/librarian` ou `/librarian stats` | Statistiques de la base |
+| `/librarian search <requête>` | Recherche dans la base |
+| `/librarian cache stats\|list\|clear\|forget <q>` | Gestion du cache de recherche |
+
+En CLI : `zer0 librarian [stats|search <q>|cache …]`.
+
+
+
 `code_exec` a un timeout par défaut de 300 s (3600 s maximum). Modifiez-le
 globalement avec `ZER0_EXEC_TIMEOUT` ou par appel (`timeout_secs`).
 
