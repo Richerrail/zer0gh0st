@@ -552,6 +552,14 @@ Cache d'embeddings : stats (défaut), purge, ou limite en Mio
 
 Fusionne les sources en double (chemin absolu vs relatif)
 
+#### `zer0 kb import-librarian`
+
+Importe the-book-of-secret-knowledge dans librarian.db
+
+| Option | Description |
+|---|---|
+| ` <PATH>` | Clone local du dépôt (défaut : téléchargement depuis GitHub) |
+
 #### `zer0 kb drop`
 
 Retire de l'index les sources dont le chemin contient ce motif
