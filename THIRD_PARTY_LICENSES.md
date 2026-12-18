@@ -7,7 +7,7 @@
 - Licence : MIT
 
 Le fichier `librarian.db` est dérivé du catalogue « Book of Secret Knowledge ».
-Les 900 fiches sont importées par `scripts/kb-import-librarian.sh`.
+Les 900 fiches sont importées par `zer0 kb import-librarian`.
 Le sous-agent `librarian` cite cette source dans chaque réponse.
 
 ```

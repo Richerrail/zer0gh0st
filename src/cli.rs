@@ -505,6 +505,11 @@ enum KbAction {
     },
     /// Fusionne les sources en double (chemin absolu vs relatif).
     Dedupe,
+    /// Importe the-book-of-secret-knowledge dans librarian.db.
+    ImportLibrarian {
+        /// Clone local du dépôt (défaut : téléchargement depuis GitHub).
+        path: Option<String>,
+    },
     /// Retire de l'index les sources dont le chemin contient ce motif.
     Drop { source: String },
     /// Show the knowledge-injection log.
@@ -1186,6 +1191,9 @@ async fn kb_cmd(action: KbAction) -> Result<()> {
         KbAction::Purge => commands::kb_purge()?,
         KbAction::Cache { action } => commands::kb_cache(action.as_deref())?,
         KbAction::Dedupe => commands::kb_dedupe()?,
+        KbAction::ImportLibrarian { path } => {
+            commands::kb_import_librarian(path.as_deref()).await?
+        }
         KbAction::Drop { source } => commands::kb_drop(&source)?,
         KbAction::Log { lines } => commands::kb_log(lines),
         KbAction::Embed { action, name } => {

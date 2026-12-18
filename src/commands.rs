@@ -1310,6 +1310,13 @@ pub fn kb_cache(action: Option<&str>) -> Result<Vec<String>> {
     }
 }
 
+/// Importe the-book-of-secret-knowledge dans `librarian.db`.
+///
+/// `path` : clone local du dépôt. `None` = téléchargement depuis GitHub.
+pub async fn kb_import_librarian(path: Option<&str>) -> Result<Vec<String>> {
+    crate::knowledge::librarian_import::import(path).await
+}
+
 /// Retire de l'index les sources dont le chemin contient `pattern`.
 pub fn kb_dedupe() -> Result<Vec<String>> {
     let n = crate::knowledge::dedupe_sources()?;

@@ -6,6 +6,7 @@
 //! configuré (sinon FTS5 seul, et on le dit).
 
 pub mod librarian;
+pub mod librarian_import;
 pub mod router;
 
 use anyhow::{anyhow, Result};

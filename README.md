@@ -238,8 +238,8 @@ Le librarian est un sous-agent isolé qui interroge la base **Book of Secret
 Knowledge** (903 entrées : CLI, cheatsheets, pentest, sysadmin).
 
 - **Base** : `~/.local/share/zer0gh0st/librarian.db` (SQLite + FTS5).
-- **Import** : `scripts/kb-import-librarian.sh [chemin-du-clone]`. Le script
-  parse le HTML du README amont. Il écrit aussi `librarian_import.json`
+- **Import** : `zer0 kb import-librarian [chemin-du-clone]`. La commande parse
+  le HTML du README amont. Elle écrit aussi `librarian_import.json`
   (date d'import, nombre d'entrées).
 - **Appel** : `delegate` avec `role: "librarian"`.
 - **Contraintes** : 1 seul outil (`librarian_search`), 3 appels maximum,

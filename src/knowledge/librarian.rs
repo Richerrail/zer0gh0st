@@ -73,7 +73,7 @@ pub fn open() -> Result<Connection> {
     let path = db_path();
     if !path.is_file() {
         return Err(anyhow!(
-            "librarian.db absent ({}) — lance scripts/kb-import-librarian.sh",
+            "librarian.db absent ({}) — lance `zer0 kb import-librarian`",
             path.display()
         ));
     }
