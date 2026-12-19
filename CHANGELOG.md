@@ -1,3 +1,13 @@
+## v0.9.95 — Import librarian en Rust (2026-12-17)
+
+- **feat(kb)** : nouvelle sous-commande `zer0 kb import-librarian`. Portage Rust
+  de l'import `the-book-of-secret-knowledge`. Nouveau module
+  `src/knowledge/librarian_import.rs` (333 lignes, 4 tests).
+- **chore** : suppression de `scripts/kb-import-librarian.sh`. Références mises à
+  jour dans `README.md` et `THIRD_PARTY_LICENSES.md`.
+- **docs** : `docs/COMMANDS.md` régénéré (+8 lignes).
+- **tests** : 549 verts, 0 rouge, 21 ignorés. Clippy 0 avertissement. fmt OK.
+
 ## v0.9.94 — Cache librarian, routeur auto, embedding rétabli (2026-12-17)
 
 - **test(tui)** : validation du cache librarian de bout en bout.
